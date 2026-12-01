@@ -9,7 +9,7 @@ scheduler = BackgroundScheduler()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Al arrancar en Render, carga datos y calibra inmediatamente
+    # Al arrancar en Render, carga datos, entrena y sincroniza Jornada 13 + Auditoría
     engine.run_full_pipeline()
     # Actualización de marcadores, clima y lesiones cada 30 minutos
     scheduler.add_job(engine.sync_live_schedule_and_audit, "interval", minutes=30)
@@ -49,7 +49,8 @@ def get_dashboard():
     teams_sorted = sorted(engine.team_stats.values(), key=lambda x: x["elo"], reverse=True)
     return {
         "model_state": engine.state,
-        "games": engine.weekly_predictions,
+        "games": engine.upcoming_predictions,
+        "audit_weeks": engine.audit_weeks,
         "teams": teams_sorted,
         "injuries": engine.injuries,
         "news": engine.news
