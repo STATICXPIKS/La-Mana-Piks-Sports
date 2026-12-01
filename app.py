@@ -2,22 +2,31 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 from apscheduler.schedulers.background import BackgroundScheduler
-from engine import BlitzEngine
+from nfl_engine import BlitzEngine
+from nhl_engine import FrostEngine
 
-engine = BlitzEngine()
+nfl = BlitzEngine()
+nhl = FrostEngine()
 scheduler = BackgroundScheduler()
+
+def sync_all_sports():
+    nfl.sync_live_schedule_and_audit()
+    nhl.sync_live_schedule_and_audit()
+
+def retrain_all_sports():
+    nfl.run_full_pipeline()
+    nhl.run_full_pipeline()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    engine.run_full_pipeline()
-    scheduler.add_job(engine.sync_live_schedule_and_audit, "interval", minutes=30)
-    scheduler.add_job(engine.fetch_injuries_and_news, "interval", minutes=60)
-    scheduler.add_job(engine.run_full_pipeline, "cron", day_of_week="tue", hour=7, minute=0)
+    retrain_all_sports()
+    scheduler.add_job(sync_all_sports, "interval", minutes=30)
+    scheduler.add_job(retrain_all_sports, "cron", hour=6, minute=30)
     scheduler.start()
     yield
     scheduler.shutdown()
 
-app = FastAPI(title="BLITZ-IA Quantitative NFL Engine", lifespan=lifespan)
+app = FastAPI(title="LA MAÑA PICKS · Multi-Sport Quantitative Engine", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -31,48 +40,71 @@ app.add_middleware(
 def health():
     return {
         "status": "ONLINE",
-        "model": engine.state["version"],
-        "weights": {
-            "structural_epa_elo": engine.state["weight_structural"],
-            "lightgbm_ml": engine.state["weight_ml"]
-        },
-        "spread_mae": engine.state["spread_mae"],
-        "last_calibrated": engine.state["last_calibrated"]
+        "platform": "LA MAÑA PICKS SPORTS",
+        "engines": {
+            "nfl": {"name": "BLITZ-IA", "version": nfl.state["version"], "mae": nfl.state["spread_mae"]},
+            "nhl": {"name": "FROST-IA", "version": nhl.state["version"], "mae": nhl.state["goals_mae"]}
+        }
     }
 
-@app.get("/api/dashboard")
-def get_dashboard():
-    teams_sorted = sorted(engine.team_stats.values(), key=lambda x: x["elo"], reverse=True)
+# ==================== ENDPOINTS NFL (BLITZ-IA) ====================
+@app.get("/api/nfl/dashboard")
+def get_nfl_dashboard():
+    teams_sorted = sorted(nfl.team_stats.values(), key=lambda x: x["elo"], reverse=True)
     return {
-        "model_state": engine.state,
-        "games": engine.upcoming_predictions,
-        "parlays": engine.upcoming_parlays,
-        "audit_weeks": engine.audit_weeks,
+        "model_state": nfl.state,
+        "games": nfl.upcoming_predictions,
+        "parlays": nfl.upcoming_parlays,
+        "audit_weeks": nfl.audit_weeks,
         "teams": teams_sorted,
-        "injuries": engine.injuries,
-        "news": engine.news
+        "injuries": nfl.injuries,
+        "news": nfl.news
     }
 
-@app.get("/api/simulate")
-def simulate_custom(
-    away: str = Query(..., description="Ej. KC"),
-    home: str = Query(..., description="Ej. BUF"),
-    spread: float = Query(None, description="Hándicap Local ej. -2.5"),
-    total: float = Query(None, description="Línea Total ej. 48.5"),
-    qb_adj_home: float = Query(0.0, description="Ajuste manual QB Local en pts"),
-    qb_adj_away: float = Query(0.0, description="Ajuste manual QB Visita en pts")
+@app.get("/api/nfl/simulate")
+def simulate_nfl(
+    away: str = Query(...),
+    home: str = Query(...),
+    spread: float = Query(None),
+    total: float = Query(None),
+    qb_adj_home: float = Query(0.0),
+    qb_adj_away: float = Query(0.0)
 ):
-    res = engine.simulate_matchup(
-        away_team=away.upper(),
-        home_team=home.upper(),
-        market_spread=spread,
-        market_total=total,
-        custom_qb_adj_home=qb_adj_home,
-        custom_qb_adj_away=qb_adj_away
-    )
-    return {"model_version": engine.state["version"], "simulation": res}
+    res = nfl.simulate_matchup(away.upper(), home.upper(), spread, total, qb_adj_home, qb_adj_away)
+    return {"model_version": nfl.state["version"], "simulation": res}
 
-@app.post("/api/recalibrate")
-def force_recalibrate():
-    engine.run_full_pipeline()
-    return {"status": "RECALIBRATED", "state": engine.state}
+@app.post("/api/nfl/recalibrate")
+def recalibrate_nfl():
+    nfl.run_full_pipeline()
+    return {"status": "RECALIBRATED", "state": nfl.state}
+
+# ==================== ENDPOINTS NHL (FROST-IA) ====================
+@app.get("/api/nhl/dashboard")
+def get_nhl_dashboard():
+    teams_sorted = sorted(nhl.team_stats.values(), key=lambda x: x["elo"], reverse=True)
+    return {
+        "model_state": nhl.state,
+        "games": nhl.upcoming_games,
+        "parlays": nhl.daily_parlays,
+        "audit_days": nhl.audit_days,
+        "teams": teams_sorted,
+        "injuries": nhl.injuries,
+        "news": nhl.news
+    }
+
+@app.get("/api/nhl/simulate")
+def simulate_nhl(
+    away: str = Query(...),
+    home: str = Query(...),
+    puckline: float = Query(None),
+    total: float = Query(None),
+    goalie_adj_home: float = Query(0.0),
+    goalie_adj_away: float = Query(0.0)
+):
+    res = nhl.simulate_matchup(away.upper(), home.upper(), puckline, total, goalie_adj_home, goalie_adj_away)
+    return {"model_version": nhl.state["version"], "simulation": res}
+
+@app.post("/api/nhl/recalibrate")
+def recalibrate_nhl():
+    nhl.run_full_pipeline()
+    return {"status": "RECALIBRATED", "state": nhl.state}
