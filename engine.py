@@ -5,7 +5,6 @@ import requests
 import numpy as np
 import pandas as pd
 from datetime import datetime, timezone
-from scipy.stats import norm
 import lightgbm as lgb
 from sklearn.metrics import mean_absolute_error, brier_score_loss
 
