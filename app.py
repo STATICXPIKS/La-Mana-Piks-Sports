@@ -1,3 +1,4 @@
+import threading
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -8,18 +9,27 @@ from nhl_engine import FrostEngine
 nfl = BlitzEngine()
 nhl = FrostEngine()
 scheduler = BackgroundScheduler()
+is_warming_up = False
 
 def sync_all_sports():
     nfl.sync_live_schedule_and_audit()
     nhl.sync_live_schedule_and_audit()
 
 def retrain_all_sports():
-    nfl.run_full_pipeline()
-    nhl.run_full_pipeline()
+    global is_warming_up
+    if is_warming_up:
+        return
+    is_warming_up = True
+    try:
+        nfl.run_full_pipeline()
+        nhl.run_full_pipeline()
+    finally:
+        is_warming_up = False
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    retrain_all_sports()
+    # Arranca en segundo plano para que Render quede LIVE en menos de 1 segundo
+    threading.Thread(target=retrain_all_sports, daemon=True).start()
     scheduler.add_job(sync_all_sports, "interval", minutes=30)
     scheduler.add_job(retrain_all_sports, "cron", hour=6, minute=30)
     scheduler.start()
@@ -40,18 +50,21 @@ app.add_middleware(
 def health():
     return {
         "status": "ONLINE",
-        "platform": "LA MAÑA PICKS SPORTS",
+        "ready": len(nfl.team_stats) > 0 and len(nhl.team_stats) > 0,
+        "warming_up": is_warming_up,
         "engines": {
             "nfl": {"name": "BLITZ-IA", "version": nfl.state["version"], "mae": nfl.state["spread_mae"]},
             "nhl": {"name": "FROST-IA", "version": nhl.state["version"], "mae": nhl.state["goals_mae"]}
         }
     }
 
-# ==================== ENDPOINTS NFL (BLITZ-IA) ====================
 @app.get("/api/nfl/dashboard")
 def get_nfl_dashboard():
+    if not nfl.team_stats and not is_warming_up:
+        threading.Thread(target=retrain_all_sports, daemon=True).start()
     teams_sorted = sorted(nfl.team_stats.values(), key=lambda x: x["elo"], reverse=True)
     return {
+        "ready": len(teams_sorted) > 0,
         "model_state": nfl.state,
         "games": nfl.upcoming_predictions,
         "parlays": nfl.upcoming_parlays,
@@ -78,11 +91,13 @@ def recalibrate_nfl():
     nfl.run_full_pipeline()
     return {"status": "RECALIBRATED", "state": nfl.state}
 
-# ==================== ENDPOINTS NHL (FROST-IA) ====================
 @app.get("/api/nhl/dashboard")
 def get_nhl_dashboard():
+    if not nhl.team_stats and not is_warming_up:
+        threading.Thread(target=retrain_all_sports, daemon=True).start()
     teams_sorted = sorted(nhl.team_stats.values(), key=lambda x: x["elo"], reverse=True)
     return {
+        "ready": len(teams_sorted) > 0,
         "model_state": nhl.state,
         "games": nhl.upcoming_games,
         "parlays": nhl.daily_parlays,
