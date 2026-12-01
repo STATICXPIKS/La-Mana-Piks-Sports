@@ -9,12 +9,9 @@ scheduler = BackgroundScheduler()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Al arrancar en Render, carga datos, entrena y sincroniza Jornada 13 + Auditoría
     engine.run_full_pipeline()
-    # Actualización de marcadores, clima y lesiones cada 30 minutos
     scheduler.add_job(engine.sync_live_schedule_and_audit, "interval", minutes=30)
     scheduler.add_job(engine.fetch_injuries_and_news, "interval", minutes=60)
-    # Reentrenamiento y auto-calibración profunda todos los martes a las 07:00 AM
     scheduler.add_job(engine.run_full_pipeline, "cron", day_of_week="tue", hour=7, minute=0)
     scheduler.start()
     yield
@@ -22,7 +19,6 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="BLITZ-IA Quantitative NFL Engine", lifespan=lifespan)
 
-# Permitir peticiones desde tu dominio de Vercel
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -50,6 +46,7 @@ def get_dashboard():
     return {
         "model_state": engine.state,
         "games": engine.upcoming_predictions,
+        "parlays": engine.upcoming_parlays,
         "audit_weeks": engine.audit_weeks,
         "teams": teams_sorted,
         "injuries": engine.injuries,
