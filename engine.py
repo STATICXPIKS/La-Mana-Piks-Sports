@@ -94,6 +94,7 @@ class BlitzEngine:
         self.injuries = {}
         self.news = []
         self.upcoming_predictions = []
+        self.upcoming_parlays = {}
         self.audit_weeks = []
 
     def _load_state(self):
@@ -441,7 +442,6 @@ class BlitzEngine:
         prob_home_win = float(np.mean(sim_margins > 0))
         prob_away_win = float(np.mean(sim_margins < 0))
 
-        # Si el casino aun no publica linea, usamos una linea de apertura estimada (Elo/Mercado) para medir Edge real
         est_market_spread = -round((elo_margin + self.state["home_field_adv"]) * 2) / 2.0
         est_market_total = 45.5
 
@@ -453,11 +453,9 @@ class BlitzEngine:
         prob_over = float(np.mean(sim_totals > line_total))
         prob_under = float(np.mean(sim_totals < line_total))
 
-        # Coberturas / Teaser (+6.5 pts)
         prob_home_teaser = float(np.mean((sim_margins + line_spread + 6.5) > 0))
         prob_away_teaser = float(np.mean((-sim_margins - line_spread + 6.5) > 0))
 
-        # Escenarios exactos de margen mas probables (Top 6)
         sim_h_scores = np.maximum(0, np.round((sim_totals + sim_margins) / 2.0)).astype(int)
         sim_a_scores = np.maximum(0, np.round((sim_totals - sim_margins) / 2.0)).astype(int)
         score_pairs = [f"{a}-{h}" for a, h in zip(sim_a_scores, sim_h_scores)]
@@ -496,6 +494,118 @@ class BlitzEngine:
             "edge_total": round(abs(proj_total - line_total), 1)
         }
 
+    def _evaluate_pick_outcome(self, pick: dict, g_status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
+        if g_status != "post":
+            return "PENDING"
+        actual_margin = h_score - a_score
+        if pick["market"] == "SPREAD":
+            line = sim["market_spread"]
+            picked_home = pick["side"] == h_abbr
+            res = (actual_margin + line) if picked_home else (-actual_margin - line)
+            return "WIN" if res > 0 else ("PUSH" if res == 0 else "LOSS")
+        elif pick["market"] == "TOTAL":
+            tot = h_score + a_score
+            picked_over = pick["side"] == "OVER"
+            diff = (tot - sim["market_total"]) if picked_over else (sim["market_total"] - tot)
+            return "WIN" if diff > 0 else ("PUSH" if diff == 0 else "LOSS")
+        else:
+            picked_home = pick["side"] == h_abbr
+            won = (h_score > a_score) if picked_home else (a_score > h_score)
+            return "WIN" if won else "LOSS"
+
+    def _build_week_parlays(self, games_list: list):
+        if not games_list:
+            return {"confiable": None, "arriesgado": None}
+
+        # Para cada juego sacamos su opcion mas segura (maxima probabilidad) y su mejor pick de valor
+        safe_pool = []
+        sharp_pool = []
+
+        for g in games_list:
+            s = g["simulation"]
+            h, a = g["home_team"], g["away_team"]
+            # Opciones de altisima seguridad para el Parlay Confiable (ML fuerte o Spread/Total dominante)
+            all_opts = [
+                {"market": "ML", "side": h, "label": f"{h} gana (ML)", "prob": s["prob_home_win"], "edge": 1.0},
+                {"market": "ML", "side": a, "label": f"{a} gana (ML)", "prob": s["prob_away_win"], "edge": 1.0},
+                {"market": "SPREAD", "side": h, "label": f"{h} {s['market_spread']:+g} (Spread)", "prob": s["prob_home_cover"], "edge": s["edge_spread"]},
+                {"market": "SPREAD", "side": a, "label": f"{a} {-s['market_spread']:+g} (Spread)", "prob": s["prob_away_cover"], "edge": s["edge_spread"]},
+                {"market": "TOTAL", "side": "OVER", "label": f"Over {s['market_total']} Pts", "prob": s["prob_over"], "edge": s["edge_total"]},
+                {"market": "TOTAL", "side": "UNDER", "label": f"Under {s['market_total']} Pts", "prob": s["prob_under"], "edge": s["edge_total"]},
+            ]
+            best_safe = max(all_opts, key=lambda x: x["prob"])
+            leg_safe = {
+                "game_id": g["game_id"],
+                "matchup": f"{h} vs {a}",
+                "home_team": h,
+                "away_team": a,
+                "home_logo": g["home_logo"],
+                "away_logo": g["away_logo"],
+                "kickoff": g["kickoff"],
+                "pick_label": best_safe["label"],
+                "prob": best_safe["prob"],
+                "status": self._evaluate_pick_outcome(best_safe, g["status"], g["home_score"], g["away_score"], s, h),
+                "final_score": f"{g['home_score']}-{g['away_score']}" if g["status"] == "post" else ""
+            }
+            safe_pool.append(leg_safe)
+
+            # Para el Arriesgado (7 juegos) usamos el best_pick multi-mercado de cada duelo
+            bp = g["best_pick"]
+            leg_sharp = {
+                "game_id": g["game_id"],
+                "matchup": f"{h} vs {a}",
+                "home_team": h,
+                "away_team": a,
+                "home_logo": g["home_logo"],
+                "away_logo": g["away_logo"],
+                "kickoff": g["kickoff"],
+                "pick_label": bp["label"],
+                "prob": bp["prob"],
+                "status": g["audit_status"],
+                "final_score": f"{g['home_score']}-{g['away_score']}" if g["status"] == "post" else ""
+            }
+            sharp_pool.append(leg_sharp)
+
+        # 1. PARLAY CONFIABLE (TOP 3 JUEGOS MAS SEGUROS)
+        top3 = sorted(safe_pool, key=lambda x: x["prob"], reverse=True)[:3]
+        conf_obj = self._summarize_parlay("PARLAY BLITZ-IA CONFIABLE", top3)
+
+        # 2. PARLAY ARRIESGADO (TOP 7 JUEGOS ALTAMENTE SEGUROS MULTI-MERCADO)
+        top7 = sorted(sharp_pool, key=lambda x: x["prob"], reverse=True)[:min(7, len(sharp_pool))]
+        arr_obj = self._summarize_parlay("PARLAY BLITZ-IA ARRIESGADO", top7)
+
+        return {"confiable": conf_obj, "arriesgado": arr_obj}
+
+    def _summarize_parlay(self, name: str, legs: list):
+        if not legs:
+            return None
+        comb_prob = 1.0
+        for l in legs:
+            comb_prob *= (l["prob"] / 100.0)
+        comb_pct = round(comb_prob * 100, 1)
+        fair_dec = round(1.0 / max(comb_prob, 0.005), 2)
+        fair_amer = f"+{int(round((fair_dec - 1) * 100))}" if fair_dec >= 2.0 else f"{int(round(-100 / (fair_dec - 1)))}"
+
+        statuses = [l["status"] for l in legs]
+        if "LOSS" in statuses:
+            ticket_status = "LOSS"
+        elif all(s in ["WIN", "PUSH"] for s in statuses) and "WIN" in statuses:
+            ticket_status = "WIN"
+        else:
+            ticket_status = "PENDING"
+
+        wins_count = sum(1 for s in statuses if s == "WIN")
+        return {
+            "name": name,
+            "count": len(legs),
+            "combined_prob": comb_pct,
+            "fair_decimal": fair_dec,
+            "fair_american": fair_amer,
+            "status": ticket_status,
+            "hits": f"{wins_count}/{len(legs)}",
+            "legs": legs
+        }
+
     def _fetch_espn_week(self, week_num: int):
         url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=2&week={week_num}"
         r = requests.get(url, timeout=8)
@@ -525,24 +635,7 @@ class BlitzEngine:
                 continue
 
             best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
-
-            audit_status = "PENDING"
-            if status_type == "post":
-                actual_margin = h_score - a_score
-                if best_pick["market"] == "SPREAD":
-                    line = sim["market_spread"]
-                    picked_home = best_pick["side"] == h_abbr
-                    res = (actual_margin + line) if picked_home else (-actual_margin - line)
-                    audit_status = "WIN" if res > 0 else ("PUSH" if res == 0 else "LOSS")
-                elif best_pick["market"] == "TOTAL":
-                    tot = h_score + a_score
-                    picked_over = best_pick["side"] == "OVER"
-                    diff = (tot - sim["market_total"]) if picked_over else (sim["market_total"] - tot)
-                    audit_status = "WIN" if diff > 0 else ("PUSH" if diff == 0 else "LOSS")
-                else:
-                    picked_home = best_pick["side"] == h_abbr
-                    won = (h_score > a_score) if picked_home else (a_score > h_score)
-                    audit_status = "WIN" if won else "LOSS"
+            audit_status = self._evaluate_pick_outcome(best_pick, status_type, h_score, a_score, sim, h_abbr)
 
             games_out.append({
                 "game_id": ev["id"],
@@ -568,26 +661,46 @@ class BlitzEngine:
             current_week = r.json().get("week", {}).get("number", 12)
             curr_games = self._fetch_espn_week(current_week)
 
-            # Si todos los juegos de la semana actual ya terminaron, cargar automaticamente la siguiente jornada (ej. Semana 13)
             all_finished = len(curr_games) > 0 and all(g["status"] == "post" for g in curr_games)
             if all_finished and current_week < 18:
                 next_games = self._fetch_espn_week(current_week + 1)
                 self.upcoming_predictions = next_games
+                self.upcoming_parlays = self._build_week_parlays(next_games)
                 self.audit_weeks = [
-                    {"week": current_week + 1, "label": "PRÓXIMA (PENDIENTE)", "games": next_games},
-                    {"week": current_week, "label": "AUDITADA (FINALIZADA)", "games": curr_games},
+                    {
+                        "week": current_week + 1,
+                        "label": "PRÓXIMA (PENDIENTE)",
+                        "games": next_games,
+                        "parlays": self.upcoming_parlays
+                    },
+                    {
+                        "week": current_week,
+                        "label": "AUDITADA (FINALIZADA)",
+                        "games": curr_games,
+                        "parlays": self._build_week_parlays(curr_games)
+                    },
                 ]
             else:
                 self.upcoming_predictions = curr_games
+                self.upcoming_parlays = self._build_week_parlays(curr_games)
                 prev_games = self._fetch_espn_week(current_week - 1) if current_week > 1 else []
-                self.audit_weeks = [{"week": current_week, "label": "JORNADA EN CURSO", "games": curr_games}]
+                self.audit_weeks = [{
+                    "week": current_week,
+                    "label": "JORNADA EN CURSO",
+                    "games": curr_games,
+                    "parlays": self.upcoming_parlays
+                }]
                 if prev_games:
-                    self.audit_weeks.append({"week": current_week - 1, "label": "AUDITADA (FINALIZADA)", "games": prev_games})
+                    self.audit_weeks.append({
+                        "week": current_week - 1,
+                        "label": "AUDITADA (FINALIZADA)",
+                        "games": prev_games,
+                        "parlays": self._build_week_parlays(prev_games)
+                    })
         except Exception as e:
             print(f"[WARN] ESPN Schedule Sync: {e}")
 
     def _select_best_pick(self, sim: dict, away: str, home: str):
-        # Evaluar Multi-Mercado equilibrado: Spread, Over/Under y Moneyline
         spread_h = sim["market_spread"]
         spread_a = -spread_h
         candidates = [
@@ -598,7 +711,6 @@ class BlitzEngine:
             {"market": "ML", "side": home, "label": f"{home} gana (ML)", "prob": sim["prob_home_win"], "edge": round(max(0, sim["prob_home_win"] - 55) / 8.0, 1)},
             {"market": "ML", "side": away, "label": f"{away} gana (ML)", "prob": sim["prob_away_win"], "edge": round(max(0, sim["prob_away_win"] - 55) / 8.0, 1)},
         ]
-        # Dar prioridad a Spreads y Totales con edge real (>1.5 pts) y probabilidad >= 54%
         sharp_picks = [c for c in candidates if c["market"] in ["SPREAD", "TOTAL"] and c["prob"] >= 54.5 and c["edge"] >= 1.5]
         if sharp_picks:
             return max(sharp_picks, key=lambda x: x["prob"] + x["edge"] * 2.2)
