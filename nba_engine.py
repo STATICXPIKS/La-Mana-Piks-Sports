@@ -344,8 +344,9 @@ class DunkEngine:
         cup_adj = self.cup_total_delta if is_nba_cup else 0.0
 
         expected_pace = (hs["pace"] + as_["pace"]) / 2.0
-        h_exp_ortg = (hs["ortg"] * as_["drtg"]) / league_avg_ortg
-        a_exp_ortg = (as_["ortg"] * hs["drtg"]) / league_avg_ortg
+        # Fórmula aditiva centrada en el promedio de la liga (evita inflar totales hacia el OVER)
+        h_exp_ortg = hs["ortg"] + (as_["drtg"] - league_avg_ortg)
+        a_exp_ortg = as_["ortg"] + (hs["drtg"] - league_avg_ortg)
 
         elo_margin = (hs["elo"] - as_["elo"]) / 26.0
         net_margin = (h_exp_ortg - a_exp_ortg) * expected_pace / 100.0
@@ -384,7 +385,11 @@ class DunkEngine:
         w_e = self.state["weight_efficiency"]
         w_m = self.state["weight_ml"]
         proj_margin = (w_e * eff_margin) + (w_m * ml_margin)
-        proj_total = (w_e * eff_total) + (w_m * ml_total)
+        raw_total = (w_e * eff_total) + (w_m * ml_total)
+
+        # Regresión equilibrada hacia el mercado/liga (75% modelo + 25% línea/promedio) para detectar tanto OVER como UNDER
+        anchor_total = float(market_total) if market_total is not None else league_avg_total
+        proj_total = (0.75 * raw_total) + (0.25 * anchor_total)
 
         proj_home_pts = round((proj_total + proj_margin) / 2.0, 1)
         proj_away_pts = round((proj_total - proj_margin) / 2.0, 1)
@@ -547,7 +552,6 @@ class DunkEngine:
             })
 
         top3 = legs_all[: min(3, len(legs_all))]
-        # El modelo decide automáticamente entre 5, 6 o máximo 7 selecciones según confianza y +EV
         strong_pool = [
             l for i, l in enumerate(legs_all)
             if l["prob"] >= 56.5 and ordered[i]["best_pick"].get("edge", 0) > 0
@@ -682,7 +686,6 @@ class DunkEngine:
                 "tomorrow": self._build_daily_parlays(tomo_games, f"MAÑANA {tomo_lbl}"),
             }
 
-            # Primero la jornada anterior ya auditada, después HOY y MAÑANA
             self.audit_days = []
             if yest_games:
                 self.audit_days.append({"label": f"AYER {yest_lbl}", "tag": "AUDITADA (FINALIZADA)", "games": yest_games, "parlays": self._build_daily_parlays(yest_games, f"AYER {yest_lbl}")})
