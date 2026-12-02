@@ -96,7 +96,6 @@ class BlitzEngine:
         with open(NFL_LOCKED_FILE, "w") as f:
             json.dump(self.locked_picks, f, indent=2)
 
-    # 1. DATOS HISTÓRICOS REALES (2025-26 Y 2026-27) + ELO DINÁMICO
     def fetch_historical_and_elo(self):
         print("[BLITZ-IA] Descargando histórico NFL 2025-26 y 2026-27...")
         url_games = "https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv"
@@ -131,7 +130,6 @@ class BlitzEngine:
         completed = completed.merge(df_elo, on="game_id", how="left")
         return completed
 
-    # 2. EPA/PLAY Y QB RATING DESDE NFLVERSE
     def compute_team_efficiency(self, completed_games: pd.DataFrame):
         latest_season = int(completed_games["season"].max())
         season_games = completed_games[completed_games["season"] == latest_season].copy()
@@ -200,7 +198,6 @@ class BlitzEngine:
                 "qb_epa": qb_info["qb_epa"],
             }
 
-    # 3. ENTRENAMIENTO LIGHTGBM + AUTO-CALIBRACIÓN CONTINUA
     def train_and_recalibrate(self, completed_games: pd.DataFrame):
         if completed_games.empty or len(completed_games) < 30:
             return
@@ -266,7 +263,6 @@ class BlitzEngine:
             self.state["calibration_log"] = self.state["calibration_log"][-15:]
             self._save_state()
 
-    # 4. LESIONES Y NOTICIAS EN ESPAÑOL
     def fetch_injuries_and_news(self):
         pos_war = {"QB": 4.2, "WR": 1.1, "LT": 0.9, "RT": 0.8, "EDGE": 1.0, "DE": 0.9, "CB": 0.9, "S": 0.7, "LB": 0.7, "RB": 0.6, "TE": 0.6}
         try:
@@ -305,7 +301,6 @@ class BlitzEngine:
         except Exception as e:
             print(f"[WARN] ESPN News: {e}")
 
-    # 5. SIMULACIÓN MONTE CARLO (25,000 ITERACIONES + NÚMEROS CLAVE NFL 3 Y 7)
     def simulate_matchup(
         self,
         away_team: str,
@@ -438,7 +433,6 @@ class BlitzEngine:
             "edge_total": round(abs(proj_total - line_total), 1),
         }
 
-    # 6. SELECTOR MULTI-MERCADO CON VALOR REAL (+EV) DE THE ODDS API / ESPN
     def _select_best_pick(self, sim: dict, away: str, home: str):
         sp_h = sim["market_spread"]
         sp_a = -sp_h
@@ -543,10 +537,18 @@ class BlitzEngine:
             })
 
         top3 = legs_all[: min(3, len(legs_all))]
-        top7 = legs_all[: min(7, len(legs_all))]
+        strong_pool = [
+            l for i, l in enumerate(legs_all)
+            if l["prob"] >= 56.5 and ordered[i]["best_pick"].get("edge", 0) > 0
+        ]
+        if len(strong_pool) >= 5:
+            risky_legs = strong_pool[: min(7, len(strong_pool))]
+        else:
+            risky_legs = legs_all[: min(5, len(legs_all))]
+
         return {
             "confiable": self._summarize_parlay(f"PARLAY BLITZ-IA CONFIABLE (S{week_num})", top3),
-            "arriesgado": self._summarize_parlay(f"PARLAY BLITZ-IA ARRIESGADO (S{week_num})", top7),
+            "arriesgado": self._summarize_parlay(f"PARLAY BLITZ-IA ARRIESGADO (S{week_num})", risky_legs),
         }
 
     def _summarize_parlay(self, name: str, legs: list):
@@ -659,21 +661,7 @@ class BlitzEngine:
             self.upcoming_predictions = curr_games
             self.upcoming_parlays = self._build_week_parlays(curr_games, curr_week)
 
-            weeks_blocks = [{
-                "week": curr_week,
-                "label": "EN CURSO",
-                "games": curr_games,
-                "parlays": self.upcoming_parlays,
-            }]
-            if curr_week + 1 <= 18:
-                next_games = self._fetch_espn_week(curr_week + 1)
-                if next_games:
-                    weeks_blocks.append({
-                        "week": curr_week + 1,
-                        "label": "PRÓXIMA (PENDIENTE)",
-                        "games": next_games,
-                        "parlays": self._build_week_parlays(next_games, curr_week + 1),
-                    })
+            weeks_blocks = []
             if curr_week - 1 >= 1:
                 prev_games = self._fetch_espn_week(curr_week - 1)
                 if prev_games:
@@ -682,6 +670,21 @@ class BlitzEngine:
                         "label": "AUDITADA (FINALIZADA)",
                         "games": prev_games,
                         "parlays": self._build_week_parlays(prev_games, curr_week - 1),
+                    })
+            weeks_blocks.append({
+                "week": curr_week,
+                "label": "EN CURSO",
+                "games": curr_games,
+                "parlays": self.upcoming_parlays,
+            })
+            if curr_week + 1 <= 18:
+                next_games = self._fetch_espn_week(curr_week + 1)
+                if next_games:
+                    weeks_blocks.append({
+                        "week": curr_week + 1,
+                        "label": "PRÓXIMA (PENDIENTE)",
+                        "games": next_games,
+                        "parlays": self._build_week_parlays(next_games, curr_week + 1),
                     })
             self.audit_weeks = weeks_blocks
         except Exception as e:
