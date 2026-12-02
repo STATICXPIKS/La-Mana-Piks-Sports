@@ -547,10 +547,19 @@ class DunkEngine:
             })
 
         top3 = legs_all[: min(3, len(legs_all))]
-        top7 = legs_all[: min(7, len(legs_all))]
+        # El modelo decide automáticamente entre 5, 6 o máximo 7 selecciones según confianza y +EV
+        strong_pool = [
+            l for i, l in enumerate(legs_all)
+            if l["prob"] >= 56.5 and ordered[i]["best_pick"].get("edge", 0) > 0
+        ]
+        if len(strong_pool) >= 5:
+            risky_legs = strong_pool[: min(7, len(strong_pool))]
+        else:
+            risky_legs = legs_all[: min(5, len(legs_all))]
+
         return {
             "confiable": self._summarize_parlay(f"PARLAY DUNK-IA CONFIABLE ({date_label})", top3),
-            "arriesgado": self._summarize_parlay(f"PARLAY DUNK-IA ARRIESGADO ({date_label})", top7),
+            "arriesgado": self._summarize_parlay(f"PARLAY DUNK-IA ARRIESGADO ({date_label})", risky_legs),
         }
 
     def _summarize_parlay(self, name: str, legs: list):
@@ -673,13 +682,14 @@ class DunkEngine:
                 "tomorrow": self._build_daily_parlays(tomo_games, f"MAÑANA {tomo_lbl}"),
             }
 
+            # Primero la jornada anterior ya auditada, después HOY y MAÑANA
             self.audit_days = []
+            if yest_games:
+                self.audit_days.append({"label": f"AYER {yest_lbl}", "tag": "AUDITADA (FINALIZADA)", "games": yest_games, "parlays": self._build_daily_parlays(yest_games, f"AYER {yest_lbl}")})
             if today_games:
                 self.audit_days.append({"label": f"HOY {today_lbl}", "tag": "JORNADA EN CURSO", "games": today_games, "parlays": self.daily_parlays["today"]})
             if tomo_games:
                 self.audit_days.append({"label": f"MAÑANA {tomo_lbl}", "tag": "PRÓXIMA (PENDIENTE)", "games": tomo_games, "parlays": self.daily_parlays["tomorrow"]})
-            if yest_games:
-                self.audit_days.append({"label": f"AYER {yest_lbl}", "tag": "AUDITADA (FINALIZADA)", "games": yest_games, "parlays": self._build_daily_parlays(yest_games, f"AYER {yest_lbl}")})
         except Exception as e:
             print(f"[WARN] NBA Schedule Sync: {e}")
 
