@@ -7,6 +7,7 @@ import pandas as pd
 from datetime import datetime, timedelta, timezone
 import lightgbm as lgb
 from sklearn.metrics import mean_absolute_error
+from odds_provider import OddsProvider
 
 NHL_STATE_FILE = "nhl_state.json"
 NHL_LOCKED_FILE = "nhl_locked_picks.json"
@@ -14,6 +15,7 @@ NHL_LOCKED_FILE = "nhl_locked_picks.json"
 NHL_TEAMS = {
     "ANA": ("Anaheim Ducks", "Western", "Pacific"),
     "BOS": ("Boston Bruins", "Eastern", "Atlantic"),
+    "BUF": ("Buffalo Sabres", "Eastern", "Atlantic"),
     "CGY": ("Calgary Flames", "Western", "Pacific"),
     "CAR": ("Carolina Hurricanes", "Eastern", "Metropolitan"),
     "CHI": ("Chicago Blackhawks", "Western", "Central"),
@@ -43,12 +45,13 @@ NHL_TEAMS = {
     "VGK": ("Vegas Golden Knights", "Western", "Pacific"),
     "WSH": ("Washington Capitals", "Eastern", "Metropolitan"),
     "WPG": ("Winnipeg Jets", "Western", "Central"),
-    "BUF": ("Buffalo Sabres", "Eastern", "Atlantic"),
 }
+
 
 def norm_nhl(abbr: str) -> str:
     mapping = {"LA": "LAK", "NJ": "NJD", "SJ": "SJS", "TB": "TBL", "UTAH": "UTA", "ARI": "UTA"}
     return mapping.get(abbr, abbr)
+
 
 class FrostEngine:
     def __init__(self):
@@ -56,13 +59,14 @@ class FrostEngine:
             "version": "FROST-IA v1.0",
             "weight_poisson": 0.65,
             "weight_ml": 0.35,
-            "home_ice_adv": 0.24,
             "goals_mae": 1.65,
+            "home_ice_adv": 0.24,
             "total_mae": 1.80,
             "last_calibrated": datetime.now(timezone.utc).isoformat(),
-            "calibration_log": []
+            "calibration_log": [],
         })
         self.locked_picks = self._load_json(NHL_LOCKED_FILE, {"games": {}})
+        self.odds_provider = OddsProvider()
         self.team_stats = {}
         self.elo_ratings = {t: 1500.0 for t in NHL_TEAMS}
         self.model_margin = None
@@ -143,7 +147,7 @@ class FrostEngine:
                     "pk_pct": pk_pct,
                     "sog_pg": round(28.5 + (gf_pg - 3.0) * 2.2, 1),
                     "elo": 1500.0,
-                    "pyth_pct": round(pyth * 100, 1)
+                    "pyth_pct": round(pyth * 100, 1),
                 }
         except Exception as e:
             print(f"[WARN] NHL Standings: {e}")
@@ -169,7 +173,7 @@ class FrostEngine:
                                     "home_team": h,
                                     "away_team": a,
                                     "home_score": int(hs),
-                                    "away_score": int(as_)
+                                    "away_score": int(as_),
                                 })
                 except Exception:
                     continue
@@ -178,7 +182,6 @@ class FrostEngine:
             return pd.DataFrame()
 
         df_games = pd.DataFrame(hist_games).drop_duplicates(subset=["game_id"]).sort_values("date")
-
         elo = {t: 1500.0 for t in NHL_TEAMS}
         curr_s = "20252026"
         elo_rows = []
@@ -188,7 +191,6 @@ class FrostEngine:
                 curr_s = row["season"]
             h, a = row["home_team"], row["away_team"]
             elo_rows.append({"game_id": row["game_id"], "home_elo_pre": elo[h], "away_elo_pre": elo[a]})
-
             exp_h = 1.0 / (1.0 + 10.0 ** ((elo[a] - (elo[h] + 35.0)) / 400.0))
             act_h = 1.0 if row["home_score"] > row["away_score"] else 0.0
             mov = math.log(abs(row["home_score"] - row["away_score"]) + 1)
@@ -207,7 +209,6 @@ class FrostEngine:
     def train_and_recalibrate(self, games: pd.DataFrame):
         if games.empty or len(games) < 40 or not self.team_stats:
             return
-
         rows = []
         for _, g in games.iterrows():
             h, a = g["home_team"], g["away_team"]
@@ -222,13 +223,12 @@ class FrostEngine:
                 "pp_pk_edge": (hs["pp_pct"] - as_["pk_pct"]) - (as_["pp_pct"] - hs["pk_pct"]),
                 "combined_xg": hs["xgf_pg"] + as_["xgf_pg"] + hs["xga_pg"] + as_["xga_pg"],
                 "actual_margin": g["home_score"] - g["away_score"],
-                "actual_total": g["home_score"] + g["away_score"]
+                "actual_total": g["home_score"] + g["away_score"],
             })
 
         df_ml = pd.DataFrame(rows)
         features = ["elo_diff", "xgf_diff", "xga_diff", "sv_diff", "pp_pk_edge", "combined_xg"]
         X = df_ml[features]
-
         self.model_margin = lgb.LGBMRegressor(n_estimators=110, learning_rate=0.04, max_depth=4, num_leaves=10, random_state=42, verbose=-1)
         self.model_total = lgb.LGBMRegressor(n_estimators=110, learning_rate=0.04, max_depth=4, num_leaves=10, random_state=42, verbose=-1)
         self.model_margin.fit(X, df_ml["actual_margin"])
@@ -237,7 +237,7 @@ class FrostEngine:
         val = df_ml.tail(60).copy()
         if len(val) >= 20:
             ml_margin = self.model_margin.predict(val[features])
-            pois_margin = (val["elo_diff"] / 150.0) + self.state["home_ice_adv"] + (val["xgf_diff"] + val["xga_diff"]) * 0.55
+            pois_margin = (val["elo_diff"] / 150.0) + self.state["home_ice_adv"] + (val["xgf_diff"] + val["xga_diff"]) * 0.45
             best_w = self.state["weight_poisson"]
             best_mae = 999.0
             for w in np.linspace(0.35, 0.85, 11):
@@ -258,7 +258,7 @@ class FrostEngine:
                 "version": self.state["version"],
                 "w_struct": self.state["weight_poisson"],
                 "w_ml": self.state["weight_ml"],
-                "spread_mae": self.state["goals_mae"]
+                "spread_mae": self.state["goals_mae"],
             })
             self.state["calibration_log"] = self.state["calibration_log"][-15:]
             self._save_state()
@@ -291,15 +291,23 @@ class FrostEngine:
                     "headline": a.get("headline"),
                     "description": a.get("description"),
                     "published": a.get("published"),
-                    "link": a.get("links", {}).get("web", {}).get("href", "")
+                    "link": a.get("links", {}).get("web", {}).get("href", ""),
                 }
                 for a in r_news.json().get("articles", [])[:12]
             ]
         except Exception as e:
             print(f"[WARN] NHL News: {e}")
 
-    # 4. POISSON MODIFICADO + PORTEROS SV% + BACK-TO-BACK + MONTE CARLO 25,000
-    def simulate_matchup(self, away_team: str, home_team: str, market_puckline: float = None, market_total: float = None, custom_goalie_adj_home: float = 0.0, custom_goalie_adj_away: float = 0.0):
+    # 4. POISSON MODIFICADO PORTEROS SV% + BACK-TO-BACK + MONTE CARLO 25,000
+    def simulate_matchup(
+        self,
+        away_team: str,
+        home_team: str,
+        market_puckline: float = None,
+        market_total: float = None,
+        goalie_adj_home: float = 0.0,
+        goalie_adj_away: float = 0.0,
+    ):
         hs = self.team_stats.get(home_team)
         as_ = self.team_stats.get(away_team)
         if not hs or not as_:
@@ -319,8 +327,25 @@ class FrostEngine:
         h_goalie_factor = (0.905 - as_["sv_pct"]) * 12.0
         a_goalie_factor = (0.905 - hs["sv_pct"]) * 12.0
 
-        lambda_home_pois = max(1.4, (hs["xgf_pg"] * as_["xga_pg"] / league_avg_g) + self.state["home_ice_adv"] + h_special + h_goalie_factor - h_inj_g + h_b2b + custom_goalie_adj_home)
-        lambda_away_pois = max(1.4, (as_["xgf_pg"] * hs["xga_pg"] / league_avg_g) + a_special + a_goalie_factor - a_inj_g + a_b2b + custom_goalie_adj_away)
+        lambda_home_pois = max(
+            1.4,
+            (hs["xgf_pg"] * as_["xga_pg"] / league_avg_g)
+            + self.state["home_ice_adv"]
+            + h_special
+            + h_goalie_factor
+            - h_inj_g
+            + h_b2b
+            + goalie_adj_home,
+        )
+        lambda_away_pois = max(
+            1.4,
+            (as_["xgf_pg"] * hs["xga_pg"] / league_avg_g)
+            + a_special
+            + a_goalie_factor
+            - a_inj_g
+            + a_b2b
+            + goalie_adj_away,
+        )
 
         if self.model_margin is not None and self.model_total is not None:
             X_p = pd.DataFrame([{
@@ -329,10 +354,10 @@ class FrostEngine:
                 "xga_diff": as_["xga_pg"] - hs["xga_pg"],
                 "sv_diff": (hs["sv_pct"] - as_["sv_pct"]) * 100.0,
                 "pp_pk_edge": (hs["pp_pct"] - as_["pk_pct"]) - (as_["pp_pct"] - hs["pk_pct"]),
-                "combined_xg": hs["xgf_pg"] + as_["xgf_pg"] + hs["xga_pg"] + as_["xga_pg"]
+                "combined_xg": hs["xgf_pg"] + as_["xgf_pg"] + hs["xga_pg"] + as_["xga_pg"],
             }])
-            ml_m = float(self.model_margin.predict(X_p)[0]) - h_inj_g + a_inj_g + h_b2b - a_b2b
-            ml_t = float(self.model_total.predict(X_p)[0])
+            ml_m = float(self.model_margin.predict(X_p)[0]) - h_inj_g + a_inj_g + h_b2b - a_b2b + goalie_adj_home - goalie_adj_away
+            ml_t = float(self.model_total.predict(X_p)[0]) - (h_inj_g + a_inj_g) * 0.6 + goalie_adj_home + goalie_adj_away
             lambda_home_ml = max(1.4, (ml_t + ml_m) / 2.0)
             lambda_away_ml = max(1.4, (ml_t - ml_m) / 2.0)
         else:
@@ -348,10 +373,9 @@ class FrostEngine:
         reg_h = rng.poisson(lam=lam_h, size=25000)
         reg_a = rng.poisson(lam=lam_a, size=25000)
 
-        ties = (reg_h == reg_a)
+        ties = reg_h == reg_a
         ot_prob_h = lam_h / (lam_h + lam_a)
         ot_home_wins = rng.random(size=25000) < ot_prob_h
-
         final_h = np.where(ties & ot_home_wins, reg_h + 1, reg_h)
         final_a = np.where(ties & (~ot_home_wins), reg_a + 1, reg_a)
 
@@ -396,29 +420,76 @@ class FrostEngine:
             "away_injuries_top": [f"{x['player']} ({x['pos']})" for x in a_inj_list[:3]],
             "top_scores": top_scores,
             "edge_goals": round(abs((lam_h - lam_a) - (-line_pl)), 2),
-            "edge_total": round(abs(float(np.mean(totals)) - line_tot), 2)
+            "edge_total": round(abs(float(np.mean(totals)) - line_tot), 2),
         }
 
-    # 5. SELECTOR EQUILIBRADO: EVALÚA ML, PUCK LINE Y OVER/UNDER POR SEGURIDAD Y VALOR (+EV)
+    # 5. SELECTOR EQUILIBRADO CON VALOR REAL (+EV) DE THE ODDS API / ESPN
     def _select_best_pick(self, sim: dict, away: str, home: str):
         pl_h = sim["market_puckline"]
         pl_a = -pl_h
+
+        def calc_ev(prob_pct, dec_odds, fallback_imp):
+            if dec_odds and dec_odds > 1.01:
+                return round(((prob_pct / 100.0) * dec_odds - 1.0) * 100.0, 2)
+            return round(prob_pct - fallback_imp, 2)
+
         ml_imp_h = 57.5 if pl_h < 0 else 42.5
-        ml_imp_a = 100.0 - ml_imp_h
         pl_imp_h = 41.0 if pl_h < 0 else 61.5
-        pl_imp_a = 100.0 - pl_imp_h
 
         cands = [
-            {"market": "ML", "side": home, "label": f"{home} gana (ML)", "prob": sim["prob_home_win"], "edge": round(sim["prob_home_win"] - ml_imp_h, 1)},
-            {"market": "ML", "side": away, "label": f"{away} gana (ML)", "prob": sim["prob_away_win"], "edge": round(sim["prob_away_win"] - ml_imp_a, 1)},
-            {"market": "PL", "side": home, "label": f"{home} {pl_h:+g} (Puck Line)", "prob": sim["prob_home_pl"], "edge": round(sim["prob_home_pl"] - pl_imp_h, 1)},
-            {"market": "PL", "side": away, "label": f"{away} {pl_a:+g} (Puck Line)", "prob": sim["prob_away_pl"], "edge": round(sim["prob_away_pl"] - pl_imp_a, 1)},
-            {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Goles", "prob": sim["prob_over"], "edge": round(sim["prob_over"] - 52.4, 1)},
-            {"market": "TOTAL", "side": "UNDER", "label": f"Under {sim['market_total']} Goles", "prob": sim["prob_under"], "edge": round(sim["prob_under"] - 52.4, 1)},
+            {
+                "market": "ML",
+                "side": home,
+                "label": f"{home} gana (ML)",
+                "prob": sim["prob_home_win"],
+                "odds": sim.get("ml_home_odds"),
+                "edge": calc_ev(sim["prob_home_win"], sim.get("ml_home_odds"), ml_imp_h),
+            },
+            {
+                "market": "ML",
+                "side": away,
+                "label": f"{away} gana (ML)",
+                "prob": sim["prob_away_win"],
+                "odds": sim.get("ml_away_odds"),
+                "edge": calc_ev(sim["prob_away_win"], sim.get("ml_away_odds"), 100.0 - ml_imp_h),
+            },
+            {
+                "market": "PL",
+                "side": home,
+                "label": f"{home} {pl_h:+g} (Puck Line)",
+                "prob": sim["prob_home_pl"],
+                "odds": sim.get("spread_home_odds"),
+                "edge": calc_ev(sim["prob_home_pl"], sim.get("spread_home_odds"), pl_imp_h),
+            },
+            {
+                "market": "PL",
+                "side": away,
+                "label": f"{away} {pl_a:+g} (Puck Line)",
+                "prob": sim["prob_away_pl"],
+                "odds": sim.get("spread_away_odds"),
+                "edge": calc_ev(sim["prob_away_pl"], sim.get("spread_away_odds"), 100.0 - pl_imp_h),
+            },
+            {
+                "market": "TOTAL",
+                "side": "OVER",
+                "label": f"Over {sim['market_total']} Goles",
+                "prob": sim["prob_over"],
+                "odds": sim.get("over_odds"),
+                "edge": calc_ev(sim["prob_over"], sim.get("over_odds"), 52.38),
+            },
+            {
+                "market": "TOTAL",
+                "side": "UNDER",
+                "label": f"Under {sim['market_total']} Goles",
+                "prob": sim["prob_under"],
+                "odds": sim.get("under_odds"),
+                "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38),
+            },
         ]
-        viable = [c for c in cands if c["prob"] >= 54.0 and c["edge"] > 0.5]
+
+        viable = [c for c in cands if c["prob"] >= 53.5 and c["edge"] > 1.0]
         if viable:
-            return max(viable, key=lambda x: x["prob"] * 0.65 + x["edge"] * 1.4)
+            return max(viable, key=lambda x: x["prob"] * 0.60 + x["edge"] * 1.5)
         return max(cands, key=lambda x: x["prob"])
 
     def _eval_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
@@ -437,11 +508,9 @@ class FrostEngine:
             won = (h_score > a_score) if pick["side"] == h_abbr else (a_score > h_score)
             return "WIN" if won else "LOSS"
 
-    # 6. PARLAYS DIARIOS UNIFICADOS CON EL PICK OFICIAL DE CADA PARTIDO
     def _build_daily_parlays(self, games_list: list, date_label: str):
         if not games_list:
             return {"confiable": None, "arriesgado": None}
-
         ordered = sorted(games_list, key=lambda x: x["best_pick"]["prob"], reverse=True)
         legs_all = []
         for g in ordered:
@@ -457,15 +526,14 @@ class FrostEngine:
                 "pick_label": bp["label"],
                 "prob": bp["prob"],
                 "status": g["audit_status"],
-                "final_score": f"{g['home_score']}-{g['away_score']}" if g["status"] == "post" else ""
+                "final_score": f"{g['home_score']}-{g['away_score']}" if g["status"] == "post" else "",
             })
 
-        top3 = legs_all[:min(3, len(legs_all))]
-        top7 = legs_all[:min(7, len(legs_all))]
-
+        top3 = legs_all[: min(3, len(legs_all))]
+        top7 = legs_all[: min(7, len(legs_all))]
         return {
             "confiable": self._summarize_parlay(f"PARLAY FROST-IA CONFIABLE ({date_label})", top3),
-            "arriesgado": self._summarize_parlay(f"PARLAY FROST-IA ARRIESGADO ({date_label})", top7)
+            "arriesgado": self._summarize_parlay(f"PARLAY FROST-IA ARRIESGADO ({date_label})", top7),
         }
 
     def _summarize_parlay(self, name: str, legs: list):
@@ -473,7 +541,7 @@ class FrostEngine:
             return None
         comb = 1.0
         for l in legs:
-            comb *= (l["prob"] / 100.0)
+            comb *= l["prob"] / 100.0
         comb_pct = round(comb * 100, 1)
         fair_dec = round(1.0 / max(comb, 0.005), 2)
         fair_amer = f"+{int(round((fair_dec - 1) * 100))}" if fair_dec >= 2.0 else f"{int(round(-100 / (fair_dec - 1)))}"
@@ -493,16 +561,18 @@ class FrostEngine:
             "fair_american": fair_amer,
             "status": t_status,
             "hits": f"{hits}/{len(legs)}",
-            "legs": legs
+            "legs": legs,
         }
 
     def _fetch_espn_nhl_date(self, date_yyyymmdd: str):
         url = f"https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard?dates={date_yyyymmdd}"
         r = requests.get(url, timeout=8)
         events = r.json().get("events", [])
+        pre_events = [e for e in events if e["competitions"][0]["status"]["type"]["state"] == "pre"]
+        odds_api_map = self.odds_provider.get_sport_odds_map("nhl", has_upcoming_games=len(pre_events) > 0)
+
         out = []
         changed_lock = False
-
         for ev in events:
             gid = ev["id"]
             comp = ev["competitions"][0]
@@ -510,31 +580,40 @@ class FrostEngine:
             st_detail = comp["status"]["type"]["shortDetail"]
             home_c = next(c for c in comp["competitors"] if c["homeAway"] == "home")
             away_c = next(c for c in comp["competitors"] if c["homeAway"] == "away")
-
             h_abbr = norm_nhl(home_c["team"]["abbreviation"])
             a_abbr = norm_nhl(away_c["team"]["abbreviation"])
             h_score = int(home_c.get("score", 0))
             a_score = int(away_c.get("score", 0))
 
-            # CONGELAMIENTO: Si el partido ya inició o terminó y existe su pick pre-juego guardado, se respeta intacto
             if gid in self.locked_picks["games"] and st_type in ["in", "post"]:
                 saved = self.locked_picks["games"][gid]
                 sim = saved["simulation"]
                 best_pick = saved["best_pick"]
             else:
-                odds = comp.get("odds", [{}])[0] if comp.get("odds") else {}
-                mkt_pl = odds.get("spread")
-                mkt_tot = odds.get("overUnder")
+                espn_fb = OddsProvider.extract_espn_fallback(comp)
+                api_q = odds_api_map.get(f"{a_abbr}_{h_abbr}", {})
+
+                mkt_pl = api_q.get("spread_line") if api_q.get("spread_line") is not None else espn_fb["spread_line"]
+                mkt_tot = api_q.get("total_line") if api_q.get("total_line") is not None else espn_fb["total_line"]
 
                 sim = self.simulate_matchup(a_abbr, h_abbr, market_puckline=mkt_pl, market_total=mkt_tot)
                 if not sim:
                     continue
+
+                sim.update({
+                    "odds_source": api_q.get("source") or espn_fb["source"],
+                    "ml_home_odds": api_q.get("ml_home_odds") or espn_fb["ml_home_odds"],
+                    "ml_away_odds": api_q.get("ml_away_odds") or espn_fb["ml_away_odds"],
+                    "spread_home_odds": api_q.get("spread_home_odds") or espn_fb["spread_home_odds"],
+                    "spread_away_odds": api_q.get("spread_away_odds") or espn_fb["spread_away_odds"],
+                    "over_odds": api_q.get("over_odds") or espn_fb["over_odds"],
+                    "under_odds": api_q.get("under_odds") or espn_fb["under_odds"],
+                })
                 best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
                 self.locked_picks["games"][gid] = {"simulation": sim, "best_pick": best_pick}
                 changed_lock = True
 
             audit_status = self._eval_outcome(best_pick, st_type, h_score, a_score, sim, h_abbr)
-
             out.append({
                 "game_id": gid,
                 "date_str": date_yyyymmdd,
@@ -549,7 +628,7 @@ class FrostEngine:
                 "home_score": h_score,
                 "simulation": sim,
                 "best_pick": best_pick,
-                "audit_status": audit_status
+                "audit_status": audit_status,
             })
 
         if changed_lock:
@@ -557,7 +636,6 @@ class FrostEngine:
                 keys = list(self.locked_picks["games"].keys())[-160:]
                 self.locked_picks["games"] = {k: self.locked_picks["games"][k] for k in keys}
             self._save_locked()
-
         return out
 
     def sync_live_schedule_and_audit(self):
@@ -569,41 +647,40 @@ class FrostEngine:
 
             yest_games = self._fetch_espn_nhl_date(yest)
             self.yesterday_teams = {g["home_team"] for g in yest_games} | {g["away_team"] for g in yest_games}
-
             today_games = self._fetch_espn_nhl_date(today)
             tomo_games = self._fetch_espn_nhl_date(tomo)
-
             self.upcoming_games = today_games + tomo_games
+
             today_label = now_mx.strftime("%d %b").upper()
             tomo_label = (now_mx + timedelta(days=1)).strftime("%d %b").upper()
             yest_label = (now_mx - timedelta(days=1)).strftime("%d %b").upper()
 
             self.daily_parlays = {
                 "today": self._build_daily_parlays(today_games, f"HOY {today_label}"),
-                "tomorrow": self._build_daily_parlays(tomo_games, f"MAÑANA {tomo_label}")
+                "tomorrow": self._build_daily_parlays(tomo_games, f"MAÑANA {tomo_label}"),
             }
 
             self.audit_days = []
             if today_games:
                 self.audit_days.append({
-                    "label": f"HOY · {today_label}",
+                    "label": f"HOY {today_label}",
                     "tag": "JORNADA EN CURSO",
                     "games": today_games,
-                    "parlays": self.daily_parlays["today"]
+                    "parlays": self.daily_parlays["today"],
                 })
             if tomo_games:
                 self.audit_days.append({
-                    "label": f"MAÑANA · {tomo_label}",
+                    "label": f"MAÑANA {tomo_label}",
                     "tag": "PRÓXIMA (PENDIENTE)",
                     "games": tomo_games,
-                    "parlays": self.daily_parlays["tomorrow"]
+                    "parlays": self.daily_parlays["tomorrow"],
                 })
             if yest_games:
                 self.audit_days.append({
-                    "label": f"AYER · {yest_label}",
+                    "label": f"AYER {yest_label}",
                     "tag": "AUDITADA (FINALIZADA)",
                     "games": yest_games,
-                    "parlays": self._build_daily_parlays(yest_games, f"AYER {yest_label}")
+                    "parlays": self._build_daily_parlays(yest_games, f"AYER {yest_label}"),
                 })
         except Exception as e:
             print(f"[WARN] NHL Schedule Sync: {e}")
