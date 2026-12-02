@@ -1,6 +1,5 @@
 import os
 import json
-import math
 import requests
 import numpy as np
 import pandas as pd
@@ -9,6 +8,7 @@ import lightgbm as lgb
 from sklearn.metrics import mean_absolute_error
 
 NBA_STATE_FILE = "nba_state.json"
+NBA_LOCKED_FILE = "nba_locked_picks.json"
 
 NBA_TEAMS = {
     "ATL": ("Atlanta Hawks", "Eastern", "Southeast"),
@@ -49,7 +49,19 @@ def norm_nba(abbr: str) -> str:
 
 class DunkEngine:
     def __init__(self):
-        self.state = self._load_state()
+        self.state = self._load_json(NBA_STATE_FILE, {
+            "version": "DUNK-IA v1.0",
+            "weight_efficiency": 0.65,
+            "weight_ml": 0.35,
+            "home_court_adv": 2.6,
+            "std_spread": 11.5,
+            "std_total": 14.2,
+            "spread_mae": 8.9,
+            "total_mae": 11.2,
+            "last_calibrated": datetime.now(timezone.utc).isoformat(),
+            "calibration_log": []
+        })
+        self.locked_picks = self._load_json(NBA_LOCKED_FILE, {"games": {}, "parlays": {}})
         self.team_stats = {}
         self.elo_ratings = {t: 1500.0 for t in NBA_TEAMS}
         self.model_spread = None
@@ -60,41 +72,33 @@ class DunkEngine:
         self.daily_parlays = {}
         self.audit_days = []
         self.yesterday_teams = set()
+        self.cup_total_delta = 0.0
 
-    def _load_state(self):
-        if os.path.exists(NBA_STATE_FILE):
-            with open(NBA_STATE_FILE, "r") as f:
-                return json.load(f)
-        return {
-            "version": "DUNK-IA v1.0",
-            "weight_efficiency": 0.62,
-            "weight_ml": 0.38,
-            "home_court_adv": 2.4,
-            "std_spread": 11.8,
-            "std_total": 14.5,
-            "spread_mae": 8.9,
-            "total_mae": 11.2,
-            "last_calibrated": datetime.now(timezone.utc).isoformat(),
-            "calibration_log": []
-        }
+    def _load_json(self, path, default):
+        if os.path.exists(path):
+            try:
+                with open(path, "r") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        return default
 
     def _save_state(self):
         with open(NBA_STATE_FILE, "w") as f:
             json.dump(self.state, f, indent=2)
 
-    # 1. ESTADÍSTICAS REALES DE EFICIENCIA POR POSESIÓN Y HISTÓRICO 2025-26 + 2026-27
-    def fetch_nba_data_and_elo(self):
-        print("[DUNK-IA] Sincronizando estadísticas NBA 2025-26 y 2026-27 (Pace, ORtg, DRtg, Elo)...")
-        hist_games = []
+    def _save_locked(self):
+        with open(NBA_LOCKED_FILE, "w") as f:
+            json.dump(self.locked_picks, f, indent=2)
 
-        # Descargar juegos reales de temporadas 2025-26 y 2026-27 desde ESPN Scoreboard por bloques de fecha
+    def fetch_nba_data_and_elo(self):
+        hist_games = []
         for season_year, start_dt, end_dt in [
             (2026, datetime(2025, 10, 21), datetime(2026, 4, 15)),
             (2027, datetime(2026, 10, 20), datetime.now() - timedelta(days=1))
         ]:
             curr = start_dt
             while curr <= end_dt:
-                # Consultamos cada 2 dias en 2025-26 para velocidad y diario en 2026-27
                 step = 2 if season_year == 2026 else 1
                 d_str = curr.strftime("%Y%m%d")
                 try:
@@ -104,6 +108,8 @@ class DunkEngine:
                         comp = ev["competitions"][0]
                         if comp["status"]["type"]["state"] != "post":
                             continue
+                        notes = " ".join([n.get("headline", "") for n in comp.get("notes", [])]).upper()
+                        is_cup = ("CUP" in notes) or ("EMIRATES" in notes)
                         home_c = next(c for c in comp["competitors"] if c["homeAway"] == "home")
                         away_c = next(c for c in comp["competitors"] if c["homeAway"] == "away")
                         h = norm_nba(home_c["team"]["abbreviation"])
@@ -113,6 +119,7 @@ class DunkEngine:
                                 "game_id": ev["id"],
                                 "season": season_year,
                                 "date": ev["date"][:10],
+                                "is_cup": int(is_cup),
                                 "home_team": h,
                                 "away_team": a,
                                 "home_score": int(home_c.get("score", 0)),
@@ -126,8 +133,13 @@ class DunkEngine:
             return pd.DataFrame()
 
         df_games = pd.DataFrame(hist_games).drop_duplicates(subset=["game_id"]).sort_values("date")
+        df_games["total_pts"] = df_games["home_score"] + df_games["away_score"]
 
-        # Elo Dinámico NBA (arrastre del 75% entre temporada 2025-26 y 2026-27)
+        cup_df = df_games[df_games["is_cup"] == 1]
+        reg_df = df_games[df_games["is_cup"] == 0]
+        if len(cup_df) >= 10 and len(reg_df) >= 20:
+            self.cup_total_delta = float(np.clip(cup_df["total_pts"].mean() - reg_df["total_pts"].mean(), -3.5, 4.5))
+
         elo = {t: 1500.0 for t in NBA_TEAMS}
         curr_s = 2026
         elo_rows = []
@@ -148,38 +160,11 @@ class DunkEngine:
             elo[a] -= delta
 
         self.elo_ratings = elo
-
-        # Calcular métricas reales por equipo desde la temporada actual 2026-27 (y fallback 2025-26)
         df_curr = df_games[df_games["season"] == 2027]
         if len(df_curr) < 30:
             df_curr = df_games
 
-        # Obtener estadísticas de boxscore reales de ESPN para calcular Pace exacto (FGA + 0.44*FTA - ORB + TOV)
-        pace_map = {}
-        try:
-            st_url = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams"
-            teams_list = requests.get(st_url, timeout=8).json().get("sports", [{}])[0].get("leagues", [{}])[0].get("teams", [])
-            for item in teams_list:
-                t_info = item.get("team", {})
-                abbr = norm_nba(t_info.get("abbreviation", ""))
-                tid = t_info.get("id")
-                if abbr not in NBA_TEAMS or not tid:
-                    continue
-                stat_res = requests.get(f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{tid}/statistics", timeout=5).json()
-                cats = stat_res.get("results", {}).get("stats", {}).get("categories", [])
-                vals = {}
-                for c in cats:
-                    for s in c.get("stats", []):
-                        vals[s.get("name")] = float(s.get("perGameValue", s.get("value", 0)) or 0)
-                fga = vals.get("fieldGoalsAttempted", 88.5)
-                fta = vals.get("freeThrowsAttempted", 22.0)
-                orb = vals.get("offensiveRebounds", 10.5)
-                tov = vals.get("turnovers", 13.8)
-                poss = fga + 0.44 * fta - orb + tov
-                if 88.0 <= poss <= 112.0:
-                    pace_map[abbr] = round(poss, 1)
-        except Exception as e:
-            print(f"[WARN] NBA Boxscore Pace: {e}")
+        league_avg_ppg = float(df_curr["total_pts"].mean() / 2.0)
 
         for team in NBA_TEAMS:
             tg = df_curr[(df_curr["home_team"] == team) | (df_curr["away_team"] == team)].sort_values("date")
@@ -202,8 +187,7 @@ class DunkEngine:
             gp = max(wins + losses, 1)
             pf_pg = pf / gp
             pa_pg = pa / gp
-            # Si ESPN no devolvio boxscore completo, derivamos Pace desde el ritmo combinado de anotacion real
-            pace = pace_map.get(team, round(98.5 + ((pf_pg + pa_pg) - 226.0) * 0.22, 1))
+            pace = round(99.2 + ((pf_pg + pa_pg) - (2.0 * league_avg_ppg)) * 0.25, 1)
             ortg = (pf_pg / pace) * 100.0
             drtg = (pa_pg / pace) * 100.0
             net_rtg = ortg - drtg
@@ -221,7 +205,7 @@ class DunkEngine:
                 "losses": losses,
                 "pf_pg": round(pf_pg, 1),
                 "pa_pg": round(pa_pg, 1),
-                "pace": round(pace, 1),
+                "pace": pace,
                 "ortg": round(ortg, 1),
                 "drtg": round(drtg, 1),
                 "net_rtg": round(net_rtg, 1),
@@ -232,7 +216,6 @@ class DunkEngine:
 
         return df_games.merge(pd.DataFrame(elo_rows), on="game_id", how="left")
 
-    # 2. ENTRENAMIENTO LIGHTGBM + AUTO-CALIBRACIÓN POISSON/EFICIENCIA VS ML
     def train_and_recalibrate(self, games: pd.DataFrame):
         if games.empty or len(games) < 40 or not self.team_stats:
             return
@@ -246,16 +229,17 @@ class DunkEngine:
             rows.append({
                 "elo_diff": g["home_elo_pre"] - g["away_elo_pre"],
                 "net_rtg_diff": hs["net_rtg"] - as_["net_rtg"],
-                "ortg_vs_drtg": (hs["ortg"] - as_["drtg"]) - (as_["ortg"] - hs["drtg"]),
+                "l10_diff": hs["l10_margin"] - as_["l10_margin"],
                 "combined_pace": (hs["pace"] + as_["pace"]) / 2.0,
                 "combined_ortg": hs["ortg"] + as_["ortg"],
                 "combined_drtg": hs["drtg"] + as_["drtg"],
+                "is_cup": g.get("is_cup", 0),
                 "actual_margin": g["home_score"] - g["away_score"],
                 "actual_total": g["home_score"] + g["away_score"]
             })
 
         df_ml = pd.DataFrame(rows)
-        features = ["elo_diff", "net_rtg_diff", "ortg_vs_drtg", "combined_pace", "combined_ortg", "combined_drtg"]
+        features = ["elo_diff", "net_rtg_diff", "l10_diff", "combined_pace", "combined_ortg", "combined_drtg", "is_cup"]
         X = df_ml[features]
 
         self.model_spread = lgb.LGBMRegressor(n_estimators=120, learning_rate=0.04, max_depth=4, num_leaves=12, random_state=42, verbose=-1)
@@ -266,11 +250,11 @@ class DunkEngine:
         val = df_ml.tail(80).copy()
         if len(val) >= 25:
             ml_margin = self.model_spread.predict(val[features])
-            eff_margin = (val["elo_diff"] / 28.0) + self.state["home_court_adv"] + (val["net_rtg_diff"] * 0.50)
+            eff_margin = (val["elo_diff"] / 26.0) + self.state["home_court_adv"] + (val["net_rtg_diff"] * 0.65)
 
             best_w = self.state["weight_efficiency"]
             best_mae = 999.0
-            for w in np.linspace(0.30, 0.85, 12):
+            for w in np.linspace(0.40, 0.85, 10):
                 mae = mean_absolute_error(val["actual_margin"], w * eff_margin + (1 - w) * ml_margin)
                 if mae < best_mae:
                     best_mae = mae
@@ -286,8 +270,8 @@ class DunkEngine:
             self.state["weight_ml"] = round(1.0 - best_w, 2)
             self.state["spread_mae"] = round(float(best_mae), 2)
             self.state["total_mae"] = round(float(mean_absolute_error(val["actual_total"], ml_total)), 2)
-            self.state["std_spread"] = round(float(np.clip(np.std(res_spread), 10.2, 13.5)), 2)
-            self.state["std_total"] = round(float(np.clip(np.std(res_total), 12.5, 16.5)), 2)
+            self.state["std_spread"] = round(float(np.clip(np.std(res_spread), 10.5, 13.5)), 2)
+            self.state["std_total"] = round(float(np.clip(np.std(res_total), 12.5, 16.0)), 2)
             self.state["last_calibrated"] = datetime.now(timezone.utc).isoformat()
             self.state["calibration_log"].append({
                 "timestamp": self.state["last_calibrated"],
@@ -299,7 +283,6 @@ class DunkEngine:
             self.state["calibration_log"] = self.state["calibration_log"][-15:]
             self._save_state()
 
-    # 3. BAJAS Y NOTICIAS EN ESPAÑOL
     def fetch_injuries_and_news(self):
         try:
             r = requests.get("https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries", timeout=8)
@@ -334,7 +317,6 @@ class DunkEngine:
         except Exception as e:
             print(f"[WARN] NBA News: {e}")
 
-    # 4. SIMULACIÓN POSESIÓN POR POSESIÓN + MONTE CARLO (10,000 ITERACIONES)
     def simulate_matchup(self, away_team: str, home_team: str, market_spread: float = None, market_total: float = None, custom_adj_home: float = 0.0, custom_adj_away: float = 0.0, is_nba_cup: bool = False):
         hs = self.team_stats.get(home_team)
         as_ = self.team_stats.get(away_team)
@@ -342,40 +324,41 @@ class DunkEngine:
             return None
 
         league_avg_ortg = float(np.mean([x["ortg"] for x in self.team_stats.values()]))
+        league_avg_total = float(np.mean([x["pf_pg"] + x["pa_pg"] for x in self.team_stats.values()]))
+
         h_inj_list = self.injuries.get(home_team, [])
         a_inj_list = self.injuries.get(away_team, [])
         h_inj_pts = sum(x["impact_pts"] for x in h_inj_list)
         a_inj_pts = sum(x["impact_pts"] for x in a_inj_list)
 
-        # Penalización real de Back-to-Back (jugar dos noches seguidas)
-        h_b2b = -2.1 if home_team in self.yesterday_teams else 0.0
-        a_b2b = -2.4 if away_team in self.yesterday_teams else 0.0
+        h_b2b = -2.0 if home_team in self.yesterday_teams else 0.0
+        a_b2b = -2.3 if away_team in self.yesterday_teams else 0.0
+        cup_adj = self.cup_total_delta if is_nba_cup else 0.0
 
-        # Factor de intensidad Emirates NBA Cup (diferencial de puntos en juego)
-        cup_total_boost = 2.2 if is_nba_cup else 0.0
-
-        # Modelo Rating de Eficiencia Posesión por Posesión
         expected_pace = (hs["pace"] + as_["pace"]) / 2.0
-        h_exp_ortg = (hs["ortg"] * as_["drtg"]) / max(league_avg_ortg, 100.0)
-        a_exp_ortg = (as_["ortg"] * hs["drtg"]) / max(league_avg_ortg, 100.0)
+        h_exp_ortg = (hs["ortg"] * as_["drtg"]) / league_avg_ortg
+        a_exp_ortg = (as_["ortg"] * hs["drtg"]) / league_avg_ortg
 
-        h_pts_eff = (h_exp_ortg * expected_pace / 100.0) + (self.state["home_court_adv"] / 2.0) - h_inj_pts + h_b2b + custom_adj_home + (cup_total_boost / 2.0)
-        a_pts_eff = (a_exp_ortg * expected_pace / 100.0) - (self.state["home_court_adv"] / 2.0) - a_inj_pts + a_b2b + custom_adj_away + (cup_total_boost / 2.0)
+        # Margen estructural equilibrado: Elo + Eficiencia Neta + Forma L10 + Localia
+        elo_margin = (hs["elo"] - as_["elo"]) / 26.0
+        net_margin = ((h_exp_ortg - a_exp_ortg) * expected_pace / 100.0)
+        form_margin = (hs["l10_margin"] - as_["l10_margin"]) * 0.15
 
-        eff_margin = h_pts_eff - a_pts_eff
-        eff_total = h_pts_eff + a_pts_eff
+        eff_margin = (0.45 * elo_margin) + (0.45 * net_margin) + (0.10 * form_margin) + self.state["home_court_adv"] - h_inj_pts + a_inj_pts + h_b2b - a_b2b + custom_adj_home - custom_adj_away
+        eff_total = ((h_exp_ortg + a_exp_ortg) * expected_pace / 100.0) + cup_adj - (h_inj_pts + a_inj_pts) * 0.45
 
         if self.model_spread is not None and self.model_total is not None:
             X_p = pd.DataFrame([{
                 "elo_diff": hs["elo"] - as_["elo"],
                 "net_rtg_diff": hs["net_rtg"] - as_["net_rtg"],
-                "ortg_vs_drtg": (hs["ortg"] - as_["drtg"]) - (as_["ortg"] - hs["drtg"]),
+                "l10_diff": hs["l10_margin"] - as_["l10_margin"],
                 "combined_pace": expected_pace,
                 "combined_ortg": hs["ortg"] + as_["ortg"],
-                "combined_drtg": hs["drtg"] + as_["drtg"]
+                "combined_drtg": hs["drtg"] + as_["drtg"],
+                "is_cup": int(is_nba_cup)
             }])
             ml_margin = float(self.model_spread.predict(X_p)[0]) - h_inj_pts + a_inj_pts + h_b2b - a_b2b + custom_adj_home - custom_adj_away
-            ml_total = float(self.model_total.predict(X_p)[0]) + cup_total_boost - (h_inj_pts + a_inj_pts) * 0.45
+            ml_total = float(self.model_total.predict(X_p)[0]) + cup_adj - (h_inj_pts + a_inj_pts) * 0.45
         else:
             ml_margin = eff_margin
             ml_total = eff_total
@@ -388,29 +371,32 @@ class DunkEngine:
         proj_home_pts = round((proj_total + proj_margin) / 2.0, 1)
         proj_away_pts = round((proj_total - proj_margin) / 2.0, 1)
 
-        # Simulación Normal Monte Carlo (10,000 iteraciones)
         rng = np.random.default_rng()
-        sim_margins = rng.normal(loc=proj_margin, scale=self.state["std_spread"], size=10000)
-        sim_totals = rng.normal(loc=proj_total, scale=self.state["std_total"], size=10000)
+        sim_margins = rng.normal(loc=proj_margin, scale=self.state["std_spread"], size=25000)
+        sim_totals = rng.normal(loc=proj_total, scale=self.state["std_total"], size=25000)
 
         prob_home_win = float(np.mean(sim_margins > 0))
         prob_away_win = float(np.mean(sim_margins < 0))
 
-        est_spread = -round(((hs["elo"] - as_["elo"]) / 28.0 + self.state["home_court_adv"]) * 2) / 2.0
+        # Si ESPN no publica linea aun, estimamos linea de mercado desde Elo + promedio real de la liga (no igual al modelo)
+        est_spread = -round((elo_margin + self.state["home_court_adv"]) * 2) / 2.0
+        est_total = round(((hs["pf_pg"] + hs["pa_pg"] + as_["pf_pg"] + as_["pa_pg"]) / 2.0) * 2) / 2.0
+        if est_total < 190:
+            est_total = round(league_avg_total * 2) / 2.0
+
         line_spread = float(market_spread) if market_spread is not None else est_spread
-        line_total = float(market_total) if market_total is not None else round(proj_total * 2) / 2.0
+        line_total = float(market_total) if market_total is not None else est_total
 
         prob_home_cover = float(np.mean((sim_margins + line_spread) > 0))
         prob_away_cover = float(np.mean((sim_margins + line_spread) < 0))
         prob_over = float(np.mean(sim_totals > line_total))
         prob_under = float(np.mean(sim_totals < line_total))
 
-        # Marcadores Exactos Top 8
         sim_h = np.round((sim_totals + sim_margins) / 2.0).astype(int)
         sim_a = np.round((sim_totals - sim_margins) / 2.0).astype(int)
         pairs = [f"{h}-{a}" for h, a in zip(sim_h, sim_a)]
         vc = pd.Series(pairs).value_counts().head(8)
-        top_scores = [{"score": k, "pct": round((v / 10000) * 100, 2)} for k, v in vc.items()]
+        top_scores = [{"score": k, "pct": round((v / 25000) * 100, 2)} for k, v in vc.items()]
 
         return {
             "away_team": away_team,
@@ -440,42 +426,59 @@ class DunkEngine:
             "edge_total": round(abs(proj_total - line_total), 1)
         }
 
-    # 5. PARLAYS DIARIOS Y AUDITORÍA AUTOMÁTICA
+    # SELECTOR EQUILIBRADO: EVALÚA ML, SPREAD Y OVER/UNDER POR VALOR (+EV) Y SEGURIDAD
+    def _select_best_pick(self, sim: dict, away: str, home: str):
+        sp_h = sim["market_spread"]
+        sp_a = -sp_h
+        # Cuota implicita estandar de mercado (-110 -> 52.38% para Spread/Total; Elo/Spread para ML)
+        ml_implied_h = min(88.0, max(12.0, 50.0 - sp_h * 3.1))
+        ml_implied_a = 100.0 - ml_implied_h
+
+        cands = [
+            {"market": "ML", "side": home, "label": f"{home} gana (ML)", "prob": sim["prob_home_win"], "edge": round(sim["prob_home_win"] - ml_implied_h, 1)},
+            {"market": "ML", "side": away, "label": f"{away} gana (ML)", "prob": sim["prob_away_win"], "edge": round(sim["prob_away_win"] - ml_implied_a, 1)},
+            {"market": "SPREAD", "side": home, "label": f"{home} {sp_h:+g} (Spread)", "prob": sim["prob_home_cover"], "edge": round(sim["prob_home_cover"] - 52.4, 1)},
+            {"market": "SPREAD", "side": away, "label": f"{away} {sp_a:+g} (Spread)", "prob": sim["prob_away_cover"], "edge": round(sim["prob_away_cover"] - 52.4, 1)},
+            {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Pts", "prob": sim["prob_over"], "edge": round(sim["prob_over"] - 52.4, 1)},
+            {"market": "TOTAL", "side": "UNDER", "label": f"Under {sim['market_total']} Pts", "prob": sim["prob_under"], "edge": round(sim["prob_under"] - 52.4, 1)},
+        ]
+        # Filtramos apuestas con probabilidad >= 54% y valor positivo (+EV)
+        viable = [c for c in cands if c["prob"] >= 54.0 and c["edge"] > 0.5]
+        if viable:
+            return max(viable, key=lambda x: x["prob"] * 0.65 + x["edge"] * 1.4)
+        return max(cands, key=lambda x: x["prob"])
+
+    def _eval_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
+        if status != "post":
+            return "PENDING"
+        margin = h_score - a_score
+        if pick["market"] == "SPREAD":
+            line = sim["market_spread"]
+            res = (margin + line) if pick["side"] == h_abbr else (-margin - line)
+            return "WIN" if res > 0 else ("PUSH" if res == 0 else "LOSS")
+        elif pick["market"] == "TOTAL":
+            tot = h_score + a_score
+            diff = (tot - sim["market_total"]) if pick["side"] == "OVER" else (sim["market_total"] - tot)
+            return "WIN" if diff > 0 else ("PUSH" if diff == 0 else "LOSS")
+        else:
+            won = (h_score > a_score) if pick["side"] == h_abbr else (a_score > h_score)
+            return "WIN" if won else "LOSS"
+
     def _build_daily_parlays(self, games_list: list, date_label: str):
         if not games_list:
             return {"confiable": None, "arriesgado": None}
-        safe_pool, sharp_pool = [], []
-        for g in games_list:
-            s = g["simulation"]
-            h, a = g["home_team"], g["away_team"]
-            opts = [
-                {"market": "ML", "side": h, "label": f"{h} gana (ML)", "prob": s["prob_home_win"]},
-                {"market": "ML", "side": a, "label": f"{a} gana (ML)", "prob": s["prob_away_win"]},
-                {"market": "SPREAD", "side": h, "label": f"{h} {s['market_spread']:+g} (Spread)", "prob": s["prob_home_cover"]},
-                {"market": "SPREAD", "side": a, "label": f"{a} {-s['market_spread']:+g} (Spread)", "prob": s["prob_away_cover"]},
-                {"market": "TOTAL", "side": "OVER", "label": f"Over {s['market_total']} Pts", "prob": s["prob_over"]},
-                {"market": "TOTAL", "side": "UNDER", "label": f"Under {s['market_total']} Pts", "prob": s["prob_under"]},
-            ]
-            best_safe = max(opts, key=lambda x: x["prob"])
-            safe_pool.append({
-                "game_id": g["game_id"],
-                "matchup": f"{h} vs {a}",
-                "home_team": h,
-                "away_team": a,
-                "home_logo": g["home_logo"],
-                "away_logo": g["away_logo"],
-                "kickoff": g["kickoff"],
-                "pick_label": best_safe["label"],
-                "prob": best_safe["prob"],
-                "status": self._eval_outcome(best_safe, g["status"], g["home_score"], g["away_score"], s, h),
-                "final_score": f"{g['home_score']}-{g['away_score']}" if g["status"] == "post" else ""
-            })
+
+        # El Parlay Confiable (3 juegos) toma los 3 picks mas seguros (maxima probabilidad) de la cartelera
+        # El Parlay Arriesgado (7 juegos) toma los 7 mejores picks oficiales de la jornada
+        ordered = sorted(games_list, key=lambda x: x["best_pick"]["prob"], reverse=True)
+        legs_all = []
+        for g in ordered:
             bp = g["best_pick"]
-            sharp_pool.append({
+            legs_all.append({
                 "game_id": g["game_id"],
-                "matchup": f"{h} vs {a}",
-                "home_team": h,
-                "away_team": a,
+                "matchup": f"{g['home_team']} vs {g['away_team']}",
+                "home_team": g["home_team"],
+                "away_team": g["away_team"],
                 "home_logo": g["home_logo"],
                 "away_logo": g["away_logo"],
                 "kickoff": g["kickoff"],
@@ -485,8 +488,8 @@ class DunkEngine:
                 "final_score": f"{g['home_score']}-{g['away_score']}" if g["status"] == "post" else ""
             })
 
-        top3 = sorted(safe_pool, key=lambda x: x["prob"], reverse=True)[:min(3, len(safe_pool))]
-        top7 = sorted(sharp_pool, key=lambda x: x["prob"], reverse=True)[:min(7, len(sharp_pool))]
+        top3 = legs_all[:min(3, len(legs_all))]
+        top7 = legs_all[:min(7, len(legs_all))]
         return {
             "confiable": self._summarize_parlay(f"PARLAY DUNK-IA CONFIABLE ({date_label})", top3),
             "arriesgado": self._summarize_parlay(f"PARLAY DUNK-IA ARRIESGADO ({date_label})", top7)
@@ -506,31 +509,18 @@ class DunkEngine:
         hits = sum(1 for s in statuses if s == "WIN")
         return {"name": name, "count": len(legs), "combined_prob": comb_pct, "fair_decimal": fair_dec, "fair_american": fair_amer, "status": t_status, "hits": f"{hits}/{len(legs)}", "legs": legs}
 
-    def _eval_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
-        if status != "post":
-            return "PENDING"
-        margin = h_score - a_score
-        if pick["market"] == "SPREAD":
-            line = sim["market_spread"]
-            res = (margin + line) if pick["side"] == h_abbr else (-margin - line)
-            return "WIN" if res > 0 else ("PUSH" if res == 0 else "LOSS")
-        elif pick["market"] == "TOTAL":
-            tot = h_score + a_score
-            diff = (tot - sim["market_total"]) if pick["side"] == "OVER" else (sim["market_total"] - tot)
-            return "WIN" if diff > 0 else ("PUSH" if diff == 0 else "LOSS")
-        else:
-            won = (h_score > a_score) if pick["side"] == h_abbr else (a_score > h_score)
-            return "WIN" if won else "LOSS"
-
     def _fetch_espn_nba_date(self, date_yyyymmdd: str):
         url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={date_yyyymmdd}"
         r = requests.get(url, timeout=8)
         events = r.json().get("events", [])
         out = []
+        changed_lock = False
+
         for ev in events:
+            gid = ev["id"]
             comp = ev["competitions"][0]
-            notes = " ".join([n.get("headline", "") for n in comp.get("notes", [])])
-            is_cup = "CUP" in notes.upper() or "EMIRATES" in notes.upper()
+            notes = " ".join([n.get("headline", "") for n in comp.get("notes", [])]).upper()
+            is_cup = ("CUP" in notes) or ("EMIRATES" in notes)
             st_type = comp["status"]["type"]["state"]
             home_c = next(c for c in comp["competitors"] if c["homeAway"] == "home")
             away_c = next(c for c in comp["competitors"] if c["homeAway"] == "away")
@@ -540,18 +530,27 @@ class DunkEngine:
             h_score = int(home_c.get("score", 0))
             a_score = int(away_c.get("score", 0))
 
-            odds = comp.get("odds", [{}])[0] if comp.get("odds") else {}
-            mkt_sp = odds.get("spread")
-            mkt_tot = odds.get("overUnder")
+            # SI EL JUEGO YA INICIÓ O TERMINÓ Y TENEMOS SU PRONÓSTICO CONGELADO, NO LO CAMBIAMOS JAMÁS
+            if gid in self.locked_picks["games"] and st_type in ["in", "post"]:
+                saved = self.locked_picks["games"][gid]
+                sim = saved["simulation"]
+                best_pick = saved["best_pick"]
+            else:
+                odds = comp.get("odds", [{}])[0] if comp.get("odds") else {}
+                mkt_sp = odds.get("spread")
+                mkt_tot = odds.get("overUnder")
+                sim = self.simulate_matchup(a_abbr, h_abbr, market_spread=mkt_sp, market_total=mkt_tot, is_nba_cup=is_cup)
+                if not sim:
+                    continue
+                best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
+                # Congelar el pick y las lineas mientras este pre-juego (o la primera vez que se registra)
+                self.locked_picks["games"][gid] = {"simulation": sim, "best_pick": best_pick}
+                changed_lock = True
 
-            sim = self.simulate_matchup(a_abbr, h_abbr, market_spread=mkt_sp, market_total=mkt_tot, is_nba_cup=is_cup)
-            if not sim:
-                continue
-            best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
             audit_status = self._eval_outcome(best_pick, st_type, h_score, a_score, sim, h_abbr)
 
             out.append({
-                "game_id": ev["id"],
+                "game_id": gid,
                 "date_str": date_yyyymmdd,
                 "kickoff": ev["date"],
                 "competition": "EMIRATES NBA CUP" if is_cup else "NBA REGULAR",
@@ -566,6 +565,14 @@ class DunkEngine:
                 "best_pick": best_pick,
                 "audit_status": audit_status
             })
+
+        if changed_lock:
+            # Limpiar historico muy viejo (>10 dias) para mantener ligero el JSON
+            if len(self.locked_picks["games"]) > 200:
+                keys = list(self.locked_picks["games"].keys())[-150:]
+                self.locked_picks["games"] = {k: self.locked_picks["games"][k] for k in keys}
+            self._save_locked()
+
         return out
 
     def sync_live_schedule_and_audit(self):
@@ -600,20 +607,6 @@ class DunkEngine:
                 self.audit_days.append({"label": f"AYER · {yest_lbl}", "tag": "AUDITADA (FINALIZADA)", "games": yest_games, "parlays": self._build_daily_parlays(yest_games, f"AYER {yest_lbl}")})
         except Exception as e:
             print(f"[WARN] NBA Schedule Sync: {e}")
-
-    def _select_best_pick(self, sim: dict, away: str, home: str):
-        sp_h = sim["market_spread"]
-        sp_a = -sp_h
-        cands = [
-            {"market": "SPREAD", "side": home, "label": f"{home} {sp_h:+g} (Spread)", "prob": sim["prob_home_cover"], "edge": sim["edge_spread"]},
-            {"market": "SPREAD", "side": away, "label": f"{away} {sp_a:+g} (Spread)", "prob": sim["prob_away_cover"], "edge": sim["edge_spread"]},
-            {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Pts", "prob": sim["prob_over"], "edge": sim["edge_total"]},
-            {"market": "TOTAL", "side": "UNDER", "label": f"Under {sim['market_total']} Pts", "prob": sim["prob_under"], "edge": sim["edge_total"]},
-            {"market": "ML", "side": home, "label": f"{home} gana (ML)", "prob": sim["prob_home_win"], "edge": round(max(0, sim["prob_home_win"] - 56) / 8.0, 1)},
-            {"market": "ML", "side": away, "label": f"{away} gana (ML)", "prob": sim["prob_away_win"], "edge": round(max(0, sim["prob_away_win"] - 56) / 8.0, 1)},
-        ]
-        sharp = [c for c in cands if c["market"] in ["SPREAD", "TOTAL"] and c["prob"] >= 54.0 and c["edge"] >= 1.5]
-        return max(sharp, key=lambda x: x["prob"] + x["edge"] * 2.0) if sharp else max(cands, key=lambda x: x["prob"])
 
     def run_full_pipeline(self):
         hist = self.fetch_nba_data_and_elo()
