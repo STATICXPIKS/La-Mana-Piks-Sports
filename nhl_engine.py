@@ -95,7 +95,6 @@ class FrostEngine:
         with open(NHL_LOCKED_FILE, "w") as f:
             json.dump(self.locked_picks, f, indent=2)
 
-    # 1. STANDINGS Y STATS EN TIEMPO REAL DE LA API OFICIAL DE LA NHL
     def fetch_nhl_standings_and_history(self):
         print("[FROST-IA] Sincronizando estadísticas NHL 2025-26 y 2026-27...")
         try:
@@ -205,7 +204,6 @@ class FrostEngine:
 
         return df_games.merge(pd.DataFrame(elo_rows), on="game_id", how="left")
 
-    # 2. ENTRENAMIENTO LIGHTGBM + AUTO-CALIBRACIÓN POISSON VS ML
     def train_and_recalibrate(self, games: pd.DataFrame):
         if games.empty or len(games) < 40 or not self.team_stats:
             return
@@ -263,7 +261,6 @@ class FrostEngine:
             self.state["calibration_log"] = self.state["calibration_log"][-15:]
             self._save_state()
 
-    # 3. LESIONES Y NOTICIAS NHL EN ESPAÑOL
     def fetch_injuries_and_news(self):
         try:
             r = requests.get("https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/injuries", timeout=8)
@@ -298,7 +295,6 @@ class FrostEngine:
         except Exception as e:
             print(f"[WARN] NHL News: {e}")
 
-    # 4. POISSON MODIFICADO PORTEROS SV% + BACK-TO-BACK + MONTE CARLO 25,000
     def simulate_matchup(
         self,
         away_team: str,
@@ -423,7 +419,6 @@ class FrostEngine:
             "edge_total": round(abs(float(np.mean(totals)) - line_tot), 2),
         }
 
-    # 5. SELECTOR EQUILIBRADO CON VALOR REAL (+EV) DE THE ODDS API / ESPN
     def _select_best_pick(self, sim: dict, away: str, home: str):
         pl_h = sim["market_puckline"]
         pl_a = -pl_h
@@ -530,10 +525,19 @@ class FrostEngine:
             })
 
         top3 = legs_all[: min(3, len(legs_all))]
-        top7 = legs_all[: min(7, len(legs_all))]
+        # El modelo decide automáticamente entre 5, 6 o máximo 7 selecciones según confianza y +EV
+        strong_pool = [
+            l for i, l in enumerate(legs_all)
+            if l["prob"] >= 56.5 and ordered[i]["best_pick"].get("edge", 0) > 0
+        ]
+        if len(strong_pool) >= 5:
+            risky_legs = strong_pool[: min(7, len(strong_pool))]
+        else:
+            risky_legs = legs_all[: min(5, len(legs_all))]
+
         return {
             "confiable": self._summarize_parlay(f"PARLAY FROST-IA CONFIABLE ({date_label})", top3),
-            "arriesgado": self._summarize_parlay(f"PARLAY FROST-IA ARRIESGADO ({date_label})", top7),
+            "arriesgado": self._summarize_parlay(f"PARLAY FROST-IA ARRIESGADO ({date_label})", risky_legs),
         }
 
     def _summarize_parlay(self, name: str, legs: list):
@@ -660,7 +664,15 @@ class FrostEngine:
                 "tomorrow": self._build_daily_parlays(tomo_games, f"MAÑANA {tomo_label}"),
             }
 
+            # Primero la jornada anterior ya auditada, después HOY y MAÑANA
             self.audit_days = []
+            if yest_games:
+                self.audit_days.append({
+                    "label": f"AYER {yest_label}",
+                    "tag": "AUDITADA (FINALIZADA)",
+                    "games": yest_games,
+                    "parlays": self._build_daily_parlays(yest_games, f"AYER {yest_label}"),
+                })
             if today_games:
                 self.audit_days.append({
                     "label": f"HOY {today_label}",
@@ -674,13 +686,6 @@ class FrostEngine:
                     "tag": "PRÓXIMA (PENDIENTE)",
                     "games": tomo_games,
                     "parlays": self.daily_parlays["tomorrow"],
-                })
-            if yest_games:
-                self.audit_days.append({
-                    "label": f"AYER {yest_label}",
-                    "tag": "AUDITADA (FINALIZADA)",
-                    "games": yest_games,
-                    "parlays": self._build_daily_parlays(yest_games, f"AYER {yest_label}"),
                 })
         except Exception as e:
             print(f"[WARN] NHL Schedule Sync: {e}")
