@@ -13,10 +13,12 @@ nba = DunkEngine()
 scheduler = BackgroundScheduler()
 is_warming_up = False
 
+
 def sync_all_sports():
     nfl.sync_live_schedule_and_audit()
     nhl.sync_live_schedule_and_audit()
     nba.sync_live_schedule_and_audit()
+
 
 def retrain_all_sports():
     global is_warming_up
@@ -30,14 +32,16 @@ def retrain_all_sports():
     finally:
         is_warming_up = False
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     threading.Thread(target=retrain_all_sports, daemon=True).start()
-    scheduler.add_job(sync_all_sports, "interval", minutes=30)
-    scheduler.add_job(retrain_all_sports, "cron", hour=6, minute=30)
+    scheduler.add_job(sync_all_sports, "interval", minutes=60, id="live_sync_60m", replace_existing=True)
+    scheduler.add_job(retrain_all_sports, "cron", hour=6, minute=30, id="daily_retrain", replace_existing=True)
     scheduler.start()
     yield
     scheduler.shutdown()
+
 
 app = FastAPI(title="LA MAÑA PICKS · Multi-Sport Quantitative Engine", lifespan=lifespan)
 
@@ -49,18 +53,21 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 @app.get("/")
 def health():
     return {
         "status": "ONLINE",
         "ready": len(nfl.team_stats) > 0 and len(nhl.team_stats) > 0 and len(nba.team_stats) > 0,
         "warming_up": is_warming_up,
+        "odds_credits_remaining": nba.odds_provider.cache.get("credits_remaining", 500),
         "engines": {
             "nfl": {"name": "BLITZ-IA", "version": nfl.state["version"], "mae": nfl.state["spread_mae"]},
             "nhl": {"name": "FROST-IA", "version": nhl.state["version"], "mae": nhl.state["goals_mae"]},
-            "nba": {"name": "DUNK-IA", "version": nba.state["version"], "mae": nba.state["spread_mae"]}
-        }
+            "nba": {"name": "DUNK-IA", "version": nba.state["version"], "mae": nba.state["spread_mae"]},
+        },
     }
+
 
 # ==================== NFL (BLITZ-IA) ====================
 @app.get("/api/nfl/dashboard")
@@ -76,18 +83,28 @@ def get_nfl_dashboard():
         "audit_weeks": nfl.audit_weeks,
         "teams": teams_sorted,
         "injuries": nfl.injuries,
-        "news": nfl.news
+        "news": nfl.news,
     }
 
+
 @app.get("/api/nfl/simulate")
-def simulate_nfl(away: str = Query(...), home: str = Query(...), spread: float = Query(None), total: float = Query(None), qb_adj_home: float = Query(0.0), qb_adj_away: float = Query(0.0)):
+def simulate_nfl(
+    away: str = Query(...),
+    home: str = Query(...),
+    spread: float = Query(None),
+    total: float = Query(None),
+    qb_adj_home: float = Query(0.0),
+    qb_adj_away: float = Query(0.0),
+):
     res = nfl.simulate_matchup(away.upper(), home.upper(), spread, total, qb_adj_home, qb_adj_away)
     return {"model_version": nfl.state["version"], "simulation": res}
+
 
 @app.post("/api/nfl/recalibrate")
 def recalibrate_nfl():
     nfl.run_full_pipeline()
     return {"status": "RECALIBRATED", "state": nfl.state}
+
 
 # ==================== NHL (FROST-IA) ====================
 @app.get("/api/nhl/dashboard")
@@ -103,18 +120,28 @@ def get_nhl_dashboard():
         "audit_days": nhl.audit_days,
         "teams": teams_sorted,
         "injuries": nhl.injuries,
-        "news": nhl.news
+        "news": nhl.news,
     }
 
+
 @app.get("/api/nhl/simulate")
-def simulate_nhl(away: str = Query(...), home: str = Query(...), puckline: float = Query(None), total: float = Query(None), goalie_adj_home: float = Query(0.0), goalie_adj_away: float = Query(0.0)):
+def simulate_nhl(
+    away: str = Query(...),
+    home: str = Query(...),
+    puckline: float = Query(None),
+    total: float = Query(None),
+    goalie_adj_home: float = Query(0.0),
+    goalie_adj_away: float = Query(0.0),
+):
     res = nhl.simulate_matchup(away.upper(), home.upper(), puckline, total, goalie_adj_home, goalie_adj_away)
     return {"model_version": nhl.state["version"], "simulation": res}
+
 
 @app.post("/api/nhl/recalibrate")
 def recalibrate_nhl():
     nhl.run_full_pipeline()
     return {"status": "RECALIBRATED", "state": nhl.state}
+
 
 # ==================== NBA (DUNK-IA) ====================
 @app.get("/api/nba/dashboard")
@@ -130,13 +157,22 @@ def get_nba_dashboard():
         "audit_days": nba.audit_days,
         "teams": teams_sorted,
         "injuries": nba.injuries,
-        "news": nba.news
+        "news": nba.news,
     }
 
+
 @app.get("/api/nba/simulate")
-def simulate_nba(away: str = Query(...), home: str = Query(...), spread: float = Query(None), total: float = Query(None), adj_home: float = Query(0.0), adj_away: float = Query(0.0)):
+def simulate_nba(
+    away: str = Query(...),
+    home: str = Query(...),
+    spread: float = Query(None),
+    total: float = Query(None),
+    adj_home: float = Query(0.0),
+    adj_away: float = Query(0.0),
+):
     res = nba.simulate_matchup(away.upper(), home.upper(), spread, total, adj_home, adj_away)
     return {"model_version": nba.state["version"], "simulation": res}
+
 
 @app.post("/api/nba/recalibrate")
 def recalibrate_nba():
