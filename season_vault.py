@@ -10,7 +10,6 @@ LOCAL_VAULT_CACHE = "lmp_season_vault_local.json"
 
 def current_season_tag() -> str:
     now = datetime.now(timezone.utc)
-    # Temporada deportiva cruza de julio a junio del siguiente año (ej. 2026-2027)
     start_year = now.year if now.month >= 7 else now.year - 1
     return f"{start_year}-{start_year + 1}"
 
@@ -109,9 +108,21 @@ class SeasonVault:
             except Exception as e:
                 print(f"[VAULT] Error guardando en Gist: {e}")
 
-    def get_game(self, sport: str, game_id: str) -> dict | None:
+    def get_game(self, sport: str, game_id: str, matchup_key: str = None) -> dict | None:
         with self._lock:
-            return self.data.get(sport, {}).get("games", {}).get(str(game_id))
+            games = self.data.get(sport, {}).get("games", {})
+            if str(game_id) in games:
+                return games[str(game_id)]
+            if matchup_key and matchup_key in games:
+                return games[matchup_key]
+            # Búsqueda por equipos en caso de que el ID numérico de ESPN difiera
+            if matchup_key and "_" in matchup_key:
+                h_target, a_target = matchup_key.split("_", 1)
+                for rec in games.values():
+                    sim = rec.get("simulation", {})
+                    if sim.get("home_team") == h_target and sim.get("away_team") == a_target:
+                        return rec
+            return None
 
     def save_game(self, sport: str, game_id: str, record: dict, flush: bool = False):
         with self._lock:
