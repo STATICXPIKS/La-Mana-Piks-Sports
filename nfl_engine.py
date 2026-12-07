@@ -323,24 +323,27 @@ class BlitzEngine:
         if roof in ["Dome", "Retractable"]:
             condition_txt = "Domo Cerrado"
             wind_kmh = 0
-        elif live_weather:
-            temp_f = live_weather.get("temperature")
-            if temp_f is not None:
-                temp_c = round((float(temp_f) - 32.0) * 5.0 / 9.0)
-            disp = str(live_weather.get("displayValue", "")).lower()
-            condition_txt = live_weather.get("displayValue", "Exterior")
+        elif isinstance(live_weather, dict) and live_weather:
+            try:
+                temp_f = live_weather.get("temperature")
+                if temp_f is not None:
+                    temp_c = round((float(temp_f) - 32.0) * 5.0 / 9.0)
+                disp = str(live_weather.get("displayValue", "")).lower()
+                condition_txt = str(live_weather.get("displayValue", "Exterior"))
 
-            if any(w in disp for w in ["snow", "blizzard", "nieve", "sleet"]):
-                weather_total_adj -= 5.8
-            elif any(w in disp for w in ["heavy rain", "thunderstorm", "tormenta"]):
-                weather_total_adj -= 5.2
-            elif any(w in disp for w in ["rain", "showers", "lluvia", "drizzle"]):
-                weather_total_adj -= 4.2
+                if any(w in disp for w in ["snow", "blizzard", "nieve", "sleet"]):
+                    weather_total_adj -= 5.8
+                elif any(w in disp for w in ["heavy rain", "thunderstorm", "tormenta"]):
+                    weather_total_adj -= 5.2
+                elif any(w in disp for w in ["rain", "showers", "lluvia", "drizzle"]):
+                    weather_total_adj -= 4.2
 
-            if "wind" in disp or wind_kmh >= 24:
-                weather_total_adj -= 2.4
-            elif temp_c <= 0:
-                weather_total_adj -= 1.6
+                if "wind" in disp or wind_kmh >= 24:
+                    weather_total_adj -= 2.4
+                elif temp_c <= 0:
+                    weather_total_adj -= 1.6
+            except Exception:
+                weather_total_adj = -2.0 if wind_kmh >= 20 else 0.0
         else:
             weather_total_adj = -2.2 if (roof == "Outdoor" and wind_kmh >= 20) else (-1.0 if (roof == "Outdoor" and temp_c <= 2) else 0.0)
 
@@ -592,8 +595,18 @@ class BlitzEngine:
                 if locked:
                     sim = locked["simulation"]
                     best_pick = locked["best_pick"]
+                    if "weather" not in sim:
+                        st_inf = NFL_TEAMS.get(h_abbr, ("", "", "", "Outdoor", 15, 10))
+                        sim["weather"] = {"roof": st_inf[3], "temp_c": st_inf[4], "wind_kmh": st_inf[5], "condition": "Registrado"}
                 else:
-                    continue
+                    live_w = ev.get("weather") or comp.get("weather")
+                    sim = self.simulate_matchup(a_abbr, h_abbr, seed_id=gid, live_weather=live_w)
+                    if not sim:
+                        continue
+                    sim["odds_source"] = "Modelo NFL (Reconstruido)"
+                    best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
+                    self.vault.save_game("nfl", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
+                    vault_dirty = True
             else:
                 espn_fb = OddsProvider.extract_espn_fallback(comp)
                 api_q = odds_api_map.get(f"{a_abbr}_{h_abbr}", {})
@@ -653,15 +666,25 @@ class BlitzEngine:
             r_curr = requests.get("https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard", timeout=8)
             curr_week = int(r_curr.json().get("week", {}).get("number", 13))
             curr_games = self._fetch_espn_week(curr_week)
-            self.upcoming_predictions = curr_games
-            self.upcoming_parlays = self._build_week_parlays(curr_games, curr_week)
+            next_games = self._fetch_espn_week(curr_week + 1) if curr_week + 1 <= 18 else []
+
+            # Si en la semana actual ya se jugaron casi todos (ej. lunes por la mañana solo queda MNF),
+            # mostramos en PARTIDOS tanto los pendientes de esta semana como los de la próxima semana
+            pending_curr = [g for g in curr_games if g["status"] == "pre"]
+            if len(pending_curr) <= 2 and next_games:
+                self.upcoming_predictions = pending_curr + next_games
+                target_week = next_games[0]["week"] if not pending_curr else curr_week
+                self.upcoming_parlays = self._build_week_parlays(self.upcoming_predictions, target_week)
+            else:
+                self.upcoming_predictions = curr_games
+                self.upcoming_parlays = self._build_week_parlays(curr_games, curr_week)
 
             if curr_games and all(g["status"] == "post" for g in curr_games):
                 self.vault.save_period_snapshot("nfl", str(curr_week), {
                     "week": curr_week,
                     "label": "AUDITADA (FINALIZADA)",
                     "games": curr_games,
-                    "parlays": self.upcoming_parlays,
+                    "parlays": self._build_week_parlays(curr_games, curr_week),
                 })
 
             if curr_week - 1 >= 1:
@@ -691,17 +714,15 @@ class BlitzEngine:
                 "week": curr_week,
                 "label": "EN CURSO",
                 "games": curr_games,
-                "parlays": self.upcoming_parlays,
+                "parlays": self._build_week_parlays(curr_games, curr_week),
             }]
-            if curr_week + 1 <= 18:
-                next_games = self._fetch_espn_week(curr_week + 1)
-                if next_games:
-                    active_weeks.append({
-                        "week": curr_week + 1,
-                        "label": "PRÓXIMA (PENDIENTE)",
-                        "games": next_games,
-                        "parlays": self._build_week_parlays(next_games, curr_week + 1),
-                    })
+            if next_games:
+                active_weeks.append({
+                    "week": curr_week + 1,
+                    "label": "PRÓXIMA (PENDIENTE)",
+                    "games": next_games,
+                    "parlays": self._build_week_parlays(next_games, curr_week + 1),
+                })
 
             self.audit_weeks = past_weeks + active_weeks
         except Exception as e:
