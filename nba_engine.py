@@ -7,9 +7,9 @@ from datetime import datetime, timedelta, timezone
 import lightgbm as lgb
 from sklearn.metrics import mean_absolute_error
 from odds_provider import OddsProvider
+from season_vault import SeasonVault
 
 NBA_STATE_FILE = "nba_state.json"
-NBA_LOCKED_FILE = "nba_locked_picks.json"
 
 NBA_TEAMS = {
     "ATL": ("Atlanta Hawks", "Eastern", "Southeast"),
@@ -64,7 +64,7 @@ class DunkEngine:
             "last_calibrated": datetime.now(timezone.utc).isoformat(),
             "calibration_log": [],
         })
-        self.locked_picks = self._load_json(NBA_LOCKED_FILE, {"games": {}, "parlays": {}})
+        self.vault = SeasonVault()
         self.odds_provider = OddsProvider()
         self.team_stats = {}
         self.elo_ratings = {t: 1500.0 for t in NBA_TEAMS}
@@ -90,10 +90,6 @@ class DunkEngine:
     def _save_state(self):
         with open(NBA_STATE_FILE, "w") as f:
             json.dump(self.state, f, indent=2)
-
-    def _save_locked(self):
-        with open(NBA_LOCKED_FILE, "w") as f:
-            json.dump(self.locked_picks, f, indent=2)
 
     def fetch_nba_data_and_elo(self):
         hist_games = []
@@ -325,6 +321,7 @@ class DunkEngine:
         custom_adj_home: float = 0.0,
         custom_adj_away: float = 0.0,
         is_nba_cup: bool = False,
+        seed_id: str = None,
     ):
         hs = self.team_stats.get(home_team)
         as_ = self.team_stats.get(away_team)
@@ -344,7 +341,6 @@ class DunkEngine:
         cup_adj = self.cup_total_delta if is_nba_cup else 0.0
 
         expected_pace = (hs["pace"] + as_["pace"]) / 2.0
-        # Fórmula aditiva centrada en el promedio de la liga (evita inflar totales hacia el OVER)
         h_exp_ortg = hs["ortg"] + (as_["drtg"] - league_avg_ortg)
         a_exp_ortg = as_["ortg"] + (hs["drtg"] - league_avg_ortg)
 
@@ -387,14 +383,13 @@ class DunkEngine:
         proj_margin = (w_e * eff_margin) + (w_m * ml_margin)
         raw_total = (w_e * eff_total) + (w_m * ml_total)
 
-        # Regresión equilibrada hacia el mercado/liga (75% modelo + 25% línea/promedio) para detectar tanto OVER como UNDER
         anchor_total = float(market_total) if market_total is not None else league_avg_total
         proj_total = (0.75 * raw_total) + (0.25 * anchor_total)
 
         proj_home_pts = round((proj_total + proj_margin) / 2.0, 1)
         proj_away_pts = round((proj_total - proj_margin) / 2.0, 1)
 
-        rng = np.random.default_rng()
+        rng = np.random.default_rng(abs(hash(seed_id)) % (2**32) if seed_id else None)
         sim_margins = rng.normal(loc=proj_margin, scale=self.state["std_spread"], size=25000)
         sim_totals = rng.normal(loc=proj_total, scale=self.state["std_total"], size=25000)
 
@@ -459,54 +454,18 @@ class DunkEngine:
 
         ml_imp_h = min(88.0, max(12.0, 50.0 - sp_h * 3.1))
         cands = [
-            {
-                "market": "ML",
-                "side": home,
-                "label": f"{home} gana (ML)",
-                "prob": sim["prob_home_win"],
-                "odds": sim.get("ml_home_odds"),
-                "edge": calc_ev(sim["prob_home_win"], sim.get("ml_home_odds"), ml_imp_h),
-            },
-            {
-                "market": "ML",
-                "side": away,
-                "label": f"{away} gana (ML)",
-                "prob": sim["prob_away_win"],
-                "odds": sim.get("ml_away_odds"),
-                "edge": calc_ev(sim["prob_away_win"], sim.get("ml_away_odds"), 100.0 - ml_imp_h),
-            },
-            {
-                "market": "SPREAD",
-                "side": home,
-                "label": f"{home} {sp_h:+g} (Spread)",
-                "prob": sim["prob_home_cover"],
-                "odds": sim.get("spread_home_odds"),
-                "edge": calc_ev(sim["prob_home_cover"], sim.get("spread_home_odds"), 52.38),
-            },
-            {
-                "market": "SPREAD",
-                "side": away,
-                "label": f"{away} {sp_a:+g} (Spread)",
-                "prob": sim["prob_away_cover"],
-                "odds": sim.get("spread_away_odds"),
-                "edge": calc_ev(sim["prob_away_cover"], sim.get("spread_away_odds"), 52.38),
-            },
-            {
-                "market": "TOTAL",
-                "side": "OVER",
-                "label": f"Over {sim['market_total']} Pts",
-                "prob": sim["prob_over"],
-                "odds": sim.get("over_odds"),
-                "edge": calc_ev(sim["prob_over"], sim.get("over_odds"), 52.38),
-            },
-            {
-                "market": "TOTAL",
-                "side": "UNDER",
-                "label": f"Under {sim['market_total']} Pts",
-                "prob": sim["prob_under"],
-                "odds": sim.get("under_odds"),
-                "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38),
-            },
+            {"market": "ML", "side": home, "label": f"{home} gana (ML)", "prob": sim["prob_home_win"],
+             "odds": sim.get("ml_home_odds"), "edge": calc_ev(sim["prob_home_win"], sim.get("ml_home_odds"), ml_imp_h)},
+            {"market": "ML", "side": away, "label": f"{away} gana (ML)", "prob": sim["prob_away_win"],
+             "odds": sim.get("ml_away_odds"), "edge": calc_ev(sim["prob_away_win"], sim.get("ml_away_odds"), 100.0 - ml_imp_h)},
+            {"market": "SPREAD", "side": home, "label": f"{home} {sp_h:+g} (Spread)", "prob": sim["prob_home_cover"],
+             "odds": sim.get("spread_home_odds"), "edge": calc_ev(sim["prob_home_cover"], sim.get("spread_home_odds"), 52.38)},
+            {"market": "SPREAD", "side": away, "label": f"{away} {sp_a:+g} (Spread)", "prob": sim["prob_away_cover"],
+             "odds": sim.get("spread_away_odds"), "edge": calc_ev(sim["prob_away_cover"], sim.get("spread_away_odds"), 52.38)},
+            {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Pts", "prob": sim["prob_over"],
+             "odds": sim.get("over_odds"), "edge": calc_ev(sim["prob_over"], sim.get("over_odds"), 52.38)},
+            {"market": "TOTAL", "side": "UNDER", "label": f"Under {sim['market_total']} Pts", "prob": sim["prob_under"],
+             "odds": sim.get("under_odds"), "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38)},
         ]
 
         viable = [c for c in cands if c["prob"] >= 53.5 and c["edge"] > 1.0]
@@ -556,10 +515,7 @@ class DunkEngine:
             l for i, l in enumerate(legs_all)
             if l["prob"] >= 56.5 and ordered[i]["best_pick"].get("edge", 0) > 0
         ]
-        if len(strong_pool) >= 5:
-            risky_legs = strong_pool[: min(7, len(strong_pool))]
-        else:
-            risky_legs = legs_all[: min(5, len(legs_all))]
+        risky_legs = strong_pool[: min(7, len(strong_pool))] if len(strong_pool) >= 5 else legs_all[: min(5, len(legs_all))]
 
         return {
             "confiable": self._summarize_parlay(f"PARLAY DUNK-IA CONFIABLE ({date_label})", top3),
@@ -597,9 +553,9 @@ class DunkEngine:
         odds_api_map = self.odds_provider.get_sport_odds_map("nba", has_upcoming_games=len(pre_events) > 0)
 
         out = []
-        changed_lock = False
+        vault_dirty = False
         for ev in events:
-            gid = ev["id"]
+            gid = str(ev["id"])
             comp = ev["competitions"][0]
             notes = " ".join([n.get("headline", "") for n in comp.get("notes", [])]).upper()
             is_cup = ("CUP" in notes) or ("EMIRATES" in notes)
@@ -611,10 +567,15 @@ class DunkEngine:
             h_score = int(home_c.get("score", 0))
             a_score = int(away_c.get("score", 0))
 
-            if gid in self.locked_picks["games"] and st_type in ["in", "post"]:
-                saved = self.locked_picks["games"][gid]
-                sim = saved["simulation"]
-                best_pick = saved["best_pick"]
+            locked = self.vault.get_game("nba", gid)
+
+            if st_type in ["in", "post"]:
+                if locked:
+                    sim = locked["simulation"]
+                    best_pick = locked["best_pick"]
+                else:
+                    # Si el juego ya empezó o terminó y no fue capturado en pre-juego, NO se inventa un pick retroactivo
+                    continue
             else:
                 espn_fb = OddsProvider.extract_espn_fallback(comp)
                 api_q = odds_api_map.get(f"{a_abbr}_{h_abbr}", {})
@@ -622,7 +583,7 @@ class DunkEngine:
                 mkt_sp = api_q.get("spread_line") if api_q.get("spread_line") is not None else espn_fb["spread_line"]
                 mkt_tot = api_q.get("total_line") if api_q.get("total_line") is not None else espn_fb["total_line"]
 
-                sim = self.simulate_matchup(a_abbr, h_abbr, market_spread=mkt_sp, market_total=mkt_tot, is_nba_cup=is_cup)
+                sim = self.simulate_matchup(a_abbr, h_abbr, market_spread=mkt_sp, market_total=mkt_tot, is_nba_cup=is_cup, seed_id=gid)
                 if not sim:
                     continue
 
@@ -636,8 +597,8 @@ class DunkEngine:
                     "under_odds": api_q.get("under_odds") or espn_fb["under_odds"],
                 })
                 best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
-                self.locked_picks["games"][gid] = {"simulation": sim, "best_pick": best_pick}
-                changed_lock = True
+                self.vault.save_game("nba", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
+                vault_dirty = True
 
             audit_status = self._eval_outcome(best_pick, st_type, h_score, a_score, sim, h_abbr)
             out.append({
@@ -657,11 +618,8 @@ class DunkEngine:
                 "audit_status": audit_status,
             })
 
-        if changed_lock:
-            if len(self.locked_picks["games"]) > 200:
-                keys = list(self.locked_picks["games"].keys())[-150:]
-                self.locked_picks["games"] = {k: self.locked_picks["games"][k] for k in keys}
-            self._save_locked()
+        if vault_dirty:
+            self.vault.flush()
         return out
 
     def sync_live_schedule_and_audit(self):
@@ -686,13 +644,36 @@ class DunkEngine:
                 "tomorrow": self._build_daily_parlays(tomo_games, f"MAÑANA {tomo_lbl}"),
             }
 
-            self.audit_days = []
             if yest_games:
-                self.audit_days.append({"label": f"AYER {yest_lbl}", "tag": "AUDITADA (FINALIZADA)", "games": yest_games, "parlays": self._build_daily_parlays(yest_games, f"AYER {yest_lbl}")})
+                self.vault.save_period_snapshot("nba", yest, {
+                    "date_key": yest,
+                    "label": yest_lbl,
+                    "tag": "AUDITADA (FINALIZADA)",
+                    "games": yest_games,
+                    "parlays": self._build_daily_parlays(yest_games, yest_lbl),
+                })
+
+            # Construimos el historial completo de la temporada guardado en el Gist + jornadas activas
+            saved_days = self.vault.get_all_periods("nba")
+            past_blocks = []
+            for d_key in sorted(saved_days.keys(), reverse=True):
+                if d_key in [today, tomo]:
+                    continue
+                blk = saved_days[d_key]
+                past_blocks.append({
+                    "label": blk["label"],
+                    "tag": "AUDITADA (FINALIZADA)",
+                    "games": blk["games"],
+                    "parlays": blk["parlays"],
+                })
+
+            active_blocks = []
             if today_games:
-                self.audit_days.append({"label": f"HOY {today_lbl}", "tag": "JORNADA EN CURSO", "games": today_games, "parlays": self.daily_parlays["today"]})
+                active_blocks.append({"label": f"HOY {today_lbl}", "tag": "JORNADA EN CURSO", "games": today_games, "parlays": self.daily_parlays["today"]})
             if tomo_games:
-                self.audit_days.append({"label": f"MAÑANA {tomo_lbl}", "tag": "PRÓXIMA (PENDIENTE)", "games": tomo_games, "parlays": self.daily_parlays["tomorrow"]})
+                active_blocks.append({"label": f"MAÑANA {tomo_lbl}", "tag": "PRÓXIMA (PENDIENTE)", "games": tomo_games, "parlays": self.daily_parlays["tomorrow"]})
+
+            self.audit_days = past_blocks + active_blocks
         except Exception as e:
             print(f"[WARN] NBA Schedule Sync: {e}")
 
