@@ -50,7 +50,7 @@ NFL_TEAMS = {
 
 def norm_abbr(abbr: str) -> str:
     mapping = {"WSH": "WAS", "JAC": "JAX", "LA": "LAR"}
-    return mapping.get(abbr, abbr)
+    return mapping.get(str(abbr).upper(), str(abbr).upper())
 
 
 class BlitzEngine:
@@ -259,28 +259,78 @@ class BlitzEngine:
             self.state["calibration_log"] = self.state["calibration_log"][-15:]
             self._save_state()
 
+    def _parse_injury_item(self, item: dict, pos_war: dict) -> dict | None:
+        status = str(item.get("status", "Questionable"))
+        status_low = status.lower()
+        if not any(k in status_low for k in ["out", "injured", "doubtful", "questionable", "ir", "suspension", "pup"]):
+            return None
+        athlete = item.get("athlete", {})
+        pos = athlete.get("position", {}).get("abbreviation", "UNK") if isinstance(athlete.get("position"), dict) else "UNK"
+        name = athlete.get("displayName") or athlete.get("fullName") or "Jugador"
+        base = pos_war.get(pos, 0.35)
+        if any(k in status_low for k in ["out", "injured", "ir", "suspension", "pup"]):
+            mult = 1.0
+        elif "doubtful" in status_low:
+            mult = 0.65
+        else:
+            mult = 0.25
+        impact = round(base * mult, 2)
+        return {"player": name, "pos": pos, "status": status, "impact_pts": impact}
+
     def fetch_injuries_and_news(self):
-        pos_war = {"QB": 4.2, "WR": 1.1, "LT": 0.9, "RT": 0.8, "EDGE": 1.0, "DE": 0.9, "CB": 0.9, "S": 0.7, "LB": 0.7, "RB": 0.6, "TE": 0.6}
+        pos_war = {
+            "QB": 4.2, "WR": 1.1, "LT": 0.9, "OT": 0.85, "RT": 0.8, "G": 0.55, "C": 0.6,
+            "EDGE": 1.0, "DE": 0.9, "DT": 0.7, "CB": 0.9, "S": 0.7, "LB": 0.7, "RB": 0.6, "TE": 0.6
+        }
+        inj_map = {t: [] for t in NFL_TEAMS}
+        name_to_abbr = {v[0].lower(): k for k, v in NFL_TEAMS.items()}
+
         try:
             r = requests.get("https://site.api.espn.com/apis/site/v2/sports/football/nfl/injuries", timeout=8)
-            inj_map = {t: [] for t in NFL_TEAMS}
-            for team_block in r.json().get("injuries", []):
-                abbr = norm_abbr(team_block.get("team", {}).get("abbreviation", ""))
-                if abbr not in inj_map:
-                    continue
-                for item in team_block.get("injuries", []):
-                    status = item.get("status", "Questionable")
+            for block in r.json().get("injuries", []):
+                raw_abbr = block.get("team", {}).get("abbreviation", "") or block.get("abbreviation", "")
+                if not raw_abbr:
+                    t_name = str(block.get("displayName", "") or block.get("team", {}).get("displayName", "")).lower()
+                    raw_abbr = name_to_abbr.get(t_name, "")
+                abbr = norm_abbr(raw_abbr)
+
+                for item in block.get("injuries", []):
                     athlete = item.get("athlete", {})
-                    pos = athlete.get("position", {}).get("abbreviation", "UNK")
-                    name = athlete.get("displayName", "Jugador")
-                    base = pos_war.get(pos, 0.4)
-                    mult = 1.0 if status in ["Out", "Injured Reserve", "Suspension"] else (0.65 if status == "Doubtful" else 0.25)
-                    impact = round(base * mult, 2)
-                    if impact >= 0.15:
-                        inj_map[abbr].append({"player": name, "pos": pos, "status": status, "impact_pts": impact})
-            self.injuries = inj_map
+                    item_abbr = abbr
+                    if not item_abbr:
+                        a_team = athlete.get("team", {})
+                        item_abbr = norm_abbr(a_team.get("abbreviation", ""))
+                    if item_abbr not in inj_map:
+                        continue
+                    parsed = self._parse_injury_item(item, pos_war)
+                    if parsed:
+                        inj_map[item_abbr].append(parsed)
         except Exception as e:
-            print(f"[WARN] ESPN Injuries: {e}")
+            print(f"[WARN] ESPN NFL Injuries Global: {e}")
+
+        # Respaldo directo por roster de equipo si ESPN global no devolvió bajas
+        espn_slug = {"WAS": "wsh", "LAR": "lar"}
+        for abbr in NFL_TEAMS:
+            if inj_map[abbr]:
+                inj_map[abbr].sort(key=lambda x: x["impact_pts"], reverse=True)
+                continue
+            try:
+                slug = espn_slug.get(abbr, abbr.lower())
+                r_tm = requests.get(f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams/{slug}/roster", timeout=6)
+                for grp in r_tm.json().get("athletes", []):
+                    items = grp.get("items", []) if isinstance(grp, dict) else [grp]
+                    for ath in items:
+                        for inj in ath.get("injuries", []):
+                            inj_copy = dict(inj)
+                            inj_copy["athlete"] = ath
+                            parsed = self._parse_injury_item(inj_copy, pos_war)
+                            if parsed:
+                                inj_map[abbr].append(parsed)
+                inj_map[abbr].sort(key=lambda x: x["impact_pts"], reverse=True)
+            except Exception:
+                pass
+
+        self.injuries = inj_map
 
         try:
             r_news = requests.get("https://site.api.espn.com/apis/site/v2/sports/football/nfl/news?lang=es", timeout=8)
@@ -349,8 +399,8 @@ class BlitzEngine:
 
         h_inj_list = self.injuries.get(home_team, [])
         a_inj_list = self.injuries.get(away_team, [])
-        h_inj_pts = sum(x["impact_pts"] for x in h_inj_list)
-        a_inj_pts = sum(x["impact_pts"] for x in a_inj_list)
+        h_inj_pts = min(7.5, sum(x["impact_pts"] for x in h_inj_list[:6]))
+        a_inj_pts = min(7.5, sum(x["impact_pts"] for x in a_inj_list[:6]))
 
         epa_margin = ((hs["off_epa"] - as_["def_epa"]) - (as_["off_epa"] - hs["def_epa"])) * 24.0
         elo_margin = (hs["elo"] - as_["elo"]) / 25.0
@@ -449,8 +499,8 @@ class BlitzEngine:
             "prob_under": round(prob_under * 100, 2),
             "home_injury_pts": round(h_inj_pts, 1),
             "away_injury_pts": round(a_inj_pts, 1),
-            "home_injuries_top": [f"{x['player']} ({x['pos']} {x['status']})" for x in h_inj_list[:3]],
-            "away_injuries_top": [f"{x['player']} ({x['pos']} {x['status']})" for x in a_inj_list[:3]],
+            "home_injuries_top": [f"{x['player']} ({x['pos']} · {x['status']})" for x in h_inj_list[:5]],
+            "away_injuries_top": [f"{x['player']} ({x['pos']} · {x['status']})" for x in a_inj_list[:5]],
             "weather": {"roof": roof, "temp_c": temp_c, "wind_kmh": wind_kmh, "condition": condition_txt},
             "key_numbers": {
                 "margin_3_pct": round(float(np.mean(np.abs(adjusted_margins) == 3)) * 100, 1),
@@ -668,16 +718,14 @@ class BlitzEngine:
             curr_games = self._fetch_espn_week(curr_week)
             next_games = self._fetch_espn_week(curr_week + 1) if curr_week + 1 <= 18 else []
 
-            # Si en la semana actual ya se jugaron casi todos (ej. lunes por la mañana solo queda MNF),
-            # mostramos en PARTIDOS tanto los pendientes de esta semana como los de la próxima semana
             pending_curr = [g for g in curr_games if g["status"] == "pre"]
             if len(pending_curr) <= 2 and next_games:
                 self.upcoming_predictions = pending_curr + next_games
                 target_week = next_games[0]["week"] if not pending_curr else curr_week
                 self.upcoming_parlays = self._build_week_parlays(self.upcoming_predictions, target_week)
             else:
-                self.upcoming_predictions = curr_games
-                self.upcoming_parlays = self._build_week_parlays(curr_games, curr_week)
+                self.upcoming_predictions = [g for g in curr_games if g["status"] != "post"] or curr_games
+                self.upcoming_parlays = self._build_week_parlays(self.upcoming_predictions, curr_week)
 
             if curr_games and all(g["status"] == "post" for g in curr_games):
                 self.vault.save_period_snapshot("nfl", str(curr_week), {
