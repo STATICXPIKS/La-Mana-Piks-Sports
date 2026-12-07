@@ -47,7 +47,7 @@ NBA_TEAMS = {
 
 def norm_nba(abbr: str) -> str:
     mapping = {"GS": "GSW", "NO": "NOP", "NY": "NYK", "SA": "SAS", "UTAH": "UTA", "WSH": "WAS"}
-    return mapping.get(abbr, abbr)
+    return mapping.get(str(abbr).upper(), str(abbr).upper())
 
 
 class DunkEngine:
@@ -278,25 +278,70 @@ class DunkEngine:
             self.state["calibration_log"] = self.state["calibration_log"][-15:]
             self._save_state()
 
+    def _parse_nba_injury(self, item: dict) -> dict | None:
+        status = str(item.get("status", "Day-To-Day"))
+        status_low = status.lower()
+        if not any(k in status_low for k in ["out", "doubtful", "questionable", "day-to-day", "injured"]):
+            return None
+        athlete = item.get("athlete", {})
+        pos = athlete.get("position", {}).get("abbreviation", "") if isinstance(athlete.get("position"), dict) else ""
+        name = athlete.get("displayName") or athlete.get("fullName") or "Jugador"
+        if any(k in status_low for k in ["out", "injured"]):
+            mult = 1.0
+        elif "doubtful" in status_low:
+            mult = 0.7
+        else:
+            mult = 0.3
+        return {"player": name, "pos": pos, "status": status, "impact_pts": round(1.8 * mult, 2)}
+
     def fetch_injuries_and_news(self):
+        inj_map = {t: [] for t in NBA_TEAMS}
+        name_to_abbr = {v[0].lower(): k for k, v in NBA_TEAMS.items()}
+
         try:
             r = requests.get("https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries", timeout=8)
-            inj_map = {t: [] for t in NBA_TEAMS}
             for block in r.json().get("injuries", []):
-                abbr = norm_nba(block.get("team", {}).get("abbreviation", ""))
-                if abbr not in inj_map:
-                    continue
+                raw_abbr = block.get("team", {}).get("abbreviation", "") or block.get("abbreviation", "")
+                if not raw_abbr:
+                    t_name = str(block.get("displayName", "") or block.get("team", {}).get("displayName", "")).lower()
+                    raw_abbr = name_to_abbr.get(t_name, "")
+                abbr = norm_nba(raw_abbr)
+
                 for item in block.get("injuries", []):
-                    status = item.get("status", "Day-To-Day")
                     athlete = item.get("athlete", {})
-                    pos = athlete.get("position", {}).get("abbreviation", "")
-                    name = athlete.get("displayName", "")
-                    if status in ["Out", "Doubtful", "Questionable"]:
-                        mult = 1.0 if status == "Out" else (0.7 if status == "Doubtful" else 0.25)
-                        inj_map[abbr].append({"player": name, "pos": pos, "status": status, "impact_pts": round(1.8 * mult, 2)})
-            self.injuries = inj_map
+                    item_abbr = abbr
+                    if not item_abbr:
+                        a_team = athlete.get("team", {})
+                        item_abbr = norm_nba(a_team.get("abbreviation", ""))
+                    if item_abbr not in inj_map:
+                        continue
+                    parsed = self._parse_nba_injury(item)
+                    if parsed:
+                        inj_map[item_abbr].append(parsed)
         except Exception as e:
-            print(f"[WARN] NBA Injuries: {e}")
+            print(f"[WARN] NBA Injuries Global: {e}")
+
+        # Respaldo directo por roster si ESPN global vino vacío para algún equipo
+        espn_slug = {"GSW": "gs", "NOP": "no", "NYK": "ny", "SAS": "sa", "UTA": "utah", "WAS": "wsh"}
+        for abbr in NBA_TEAMS:
+            if inj_map[abbr]:
+                inj_map[abbr].sort(key=lambda x: x["impact_pts"], reverse=True)
+                continue
+            try:
+                slug = espn_slug.get(abbr, abbr.lower())
+                r_tm = requests.get(f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{slug}/roster", timeout=6)
+                for ath in r_tm.json().get("athletes", []):
+                    for inj in ath.get("injuries", []):
+                        inj_copy = dict(inj)
+                        inj_copy["athlete"] = ath
+                        parsed = self._parse_nba_injury(inj_copy)
+                        if parsed:
+                            inj_map[abbr].append(parsed)
+                inj_map[abbr].sort(key=lambda x: x["impact_pts"], reverse=True)
+            except Exception:
+                pass
+
+        self.injuries = inj_map
 
         try:
             r_news = requests.get("https://site.api.espn.com/apis/site/v2/sports/basketball/nba/news?lang=es", timeout=8)
@@ -333,8 +378,8 @@ class DunkEngine:
 
         h_inj_list = self.injuries.get(home_team, [])
         a_inj_list = self.injuries.get(away_team, [])
-        h_inj_pts = sum(x["impact_pts"] for x in h_inj_list)
-        a_inj_pts = sum(x["impact_pts"] for x in a_inj_list)
+        h_inj_pts = min(6.5, sum(x["impact_pts"] for x in h_inj_list[:5]))
+        a_inj_pts = min(6.5, sum(x["impact_pts"] for x in a_inj_list[:5]))
 
         h_b2b = -2.0 if home_team in self.yesterday_teams else 0.0
         a_b2b = -2.3 if away_team in self.yesterday_teams else 0.0
@@ -436,8 +481,8 @@ class DunkEngine:
             "is_nba_cup": is_nba_cup,
             "home_injury_pts": round(h_inj_pts, 1),
             "away_injury_pts": round(a_inj_pts, 1),
-            "home_injuries_top": [f"{x['player']} ({x['status']})" for x in h_inj_list[:3]],
-            "away_injuries_top": [f"{x['player']} ({x['status']})" for x in a_inj_list[:3]],
+            "home_injuries_top": [f"{x['player']} ({x['status']})" for x in h_inj_list[:5]],
+            "away_injuries_top": [f"{x['player']} ({x['status']})" for x in a_inj_list[:5]],
             "top_scores": top_scores,
             "edge_spread": round(abs(-proj_margin - line_spread), 1),
             "edge_total": round(abs(proj_total - line_total), 1),
