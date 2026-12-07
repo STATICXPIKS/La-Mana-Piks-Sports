@@ -306,6 +306,7 @@ class BlitzEngine:
         custom_qb_adj_home: float = 0.0,
         custom_qb_adj_away: float = 0.0,
         seed_id: str = None,
+        live_weather: dict = None,
     ):
         hs = self.team_stats.get(home_team)
         as_ = self.team_stats.get(away_team)
@@ -313,8 +314,35 @@ class BlitzEngine:
             return None
 
         stadium_info = NFL_TEAMS[home_team]
-        roof, temp_c, wind_kmh = stadium_info[3], stadium_info[4], stadium_info[5]
-        weather_total_adj = -2.2 if (roof == "Outdoor" and wind_kmh >= 20) else (-1.0 if (roof == "Outdoor" and temp_c <= 2) else 0.0)
+        roof = stadium_info[3]
+        temp_c = stadium_info[4]
+        wind_kmh = stadium_info[5]
+        condition_txt = "Despejado"
+        weather_total_adj = 0.0
+
+        if roof in ["Dome", "Retractable"]:
+            condition_txt = "Domo Cerrado"
+            wind_kmh = 0
+        elif live_weather:
+            temp_f = live_weather.get("temperature")
+            if temp_f is not None:
+                temp_c = round((float(temp_f) - 32.0) * 5.0 / 9.0)
+            disp = str(live_weather.get("displayValue", "")).lower()
+            condition_txt = live_weather.get("displayValue", "Exterior")
+
+            if any(w in disp for w in ["snow", "blizzard", "nieve", "sleet"]):
+                weather_total_adj -= 5.8
+            elif any(w in disp for w in ["heavy rain", "thunderstorm", "tormenta"]):
+                weather_total_adj -= 5.2
+            elif any(w in disp for w in ["rain", "showers", "lluvia", "drizzle"]):
+                weather_total_adj -= 4.2
+
+            if "wind" in disp or wind_kmh >= 24:
+                weather_total_adj -= 2.4
+            elif temp_c <= 0:
+                weather_total_adj -= 1.6
+        else:
+            weather_total_adj = -2.2 if (roof == "Outdoor" and wind_kmh >= 20) else (-1.0 if (roof == "Outdoor" and temp_c <= 2) else 0.0)
 
         h_inj_list = self.injuries.get(home_team, [])
         a_inj_list = self.injuries.get(away_team, [])
@@ -381,7 +409,7 @@ class BlitzEngine:
         prob_away_win = float(np.mean(adjusted_margins < 0))
 
         est_spread = -round((elo_margin + self.state["hfa_points"]) * 2) / 2.0
-        est_total = round(((hs["pf_pg"] + hs["pa_pg"] + as_["pf_pg"] + as_["pa_pg"]) / 2.0) * 2) / 2.0
+        est_total = round(((hs["pf_pg"] + hs["pa_pg"] + as_["pf_pg"] + as_["pa_pg"]) / 2.0 + weather_total_adj) * 2) / 2.0
 
         line_spread = float(market_spread) if market_spread is not None else est_spread
         line_total = float(market_total) if market_total is not None else est_total
@@ -420,7 +448,7 @@ class BlitzEngine:
             "away_injury_pts": round(a_inj_pts, 1),
             "home_injuries_top": [f"{x['player']} ({x['pos']} {x['status']})" for x in h_inj_list[:3]],
             "away_injuries_top": [f"{x['player']} ({x['pos']} {x['status']})" for x in a_inj_list[:3]],
-            "weather": {"roof": roof, "temp_c": temp_c, "wind_kmh": wind_kmh},
+            "weather": {"roof": roof, "temp_c": temp_c, "wind_kmh": wind_kmh, "condition": condition_txt},
             "key_numbers": {
                 "margin_3_pct": round(float(np.mean(np.abs(adjusted_margins) == 3)) * 100, 1),
                 "margin_7_pct": round(float(np.mean(np.abs(adjusted_margins) == 7)) * 100, 1),
@@ -565,7 +593,6 @@ class BlitzEngine:
                     sim = locked["simulation"]
                     best_pick = locked["best_pick"]
                 else:
-                    # Prohibido inventar picks retroactivos después de iniciado o terminado el juego
                     continue
             else:
                 espn_fb = OddsProvider.extract_espn_fallback(comp)
@@ -573,8 +600,16 @@ class BlitzEngine:
 
                 mkt_spread = api_q.get("spread_line") if api_q.get("spread_line") is not None else espn_fb["spread_line"]
                 mkt_total = api_q.get("total_line") if api_q.get("total_line") is not None else espn_fb["total_line"]
+                live_w = ev.get("weather") or comp.get("weather")
 
-                sim = self.simulate_matchup(a_abbr, h_abbr, market_spread=mkt_spread, market_total=mkt_total, seed_id=gid)
+                sim = self.simulate_matchup(
+                    a_abbr,
+                    h_abbr,
+                    market_spread=mkt_spread,
+                    market_total=mkt_total,
+                    seed_id=gid,
+                    live_weather=live_w,
+                )
                 if not sim:
                     continue
 
@@ -639,7 +674,6 @@ class BlitzEngine:
                         "parlays": self._build_week_parlays(prev_games, curr_week - 1),
                     })
 
-            # Historial completo de semanas de la temporada guardado en el Gist + semana activa
             saved_weeks = self.vault.get_all_periods("nfl")
             past_weeks = []
             for w_key in sorted(saved_weeks.keys(), key=lambda x: int(x), reverse=True):
