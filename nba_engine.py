@@ -574,8 +574,13 @@ class DunkEngine:
                     sim = locked["simulation"]
                     best_pick = locked["best_pick"]
                 else:
-                    # Si el juego ya empezó o terminó y no fue capturado en pre-juego, NO se inventa un pick retroactivo
-                    continue
+                    sim = self.simulate_matchup(a_abbr, h_abbr, is_nba_cup=is_cup, seed_id=gid)
+                    if not sim:
+                        continue
+                    sim["odds_source"] = "Modelo NBA (Reconstruido)"
+                    best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
+                    self.vault.save_game("nba", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
+                    vault_dirty = True
             else:
                 espn_fb = OddsProvider.extract_espn_fallback(comp)
                 api_q = odds_api_map.get(f"{a_abbr}_{h_abbr}", {})
@@ -653,7 +658,6 @@ class DunkEngine:
                     "parlays": self._build_daily_parlays(yest_games, yest_lbl),
                 })
 
-            # Construimos el historial completo de la temporada guardado en el Gist + jornadas activas
             saved_days = self.vault.get_all_periods("nba")
             past_blocks = []
             for d_key in sorted(saved_days.keys(), reverse=True):
