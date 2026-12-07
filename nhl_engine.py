@@ -541,7 +541,7 @@ class FrostEngine:
             h_score = int(home_c.get("score", 0))
             a_score = int(away_c.get("score", 0))
 
-            locked = self.vault.get_game("nhl", gid)
+            locked = self.vault.get_game("nhl", gid, f"{h_abbr}_{a_abbr}")
 
             if st_type in ["in", "post"]:
                 if locked:
