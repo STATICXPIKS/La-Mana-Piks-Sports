@@ -586,7 +586,7 @@ class BlitzEngine:
             h_score = int(home_c.get("score", 0))
             a_score = int(away_c.get("score", 0))
 
-            locked = self.vault.get_game("nfl", gid)
+            locked = self.vault.get_game("nfl", gid, f"{h_abbr}_{a_abbr}")
 
             if status_type in ["in", "post"]:
                 if locked:
