@@ -8,9 +8,9 @@ from datetime import datetime, timezone
 import lightgbm as lgb
 from sklearn.metrics import mean_absolute_error
 from odds_provider import OddsProvider
+from season_vault import SeasonVault
 
 NFL_STATE_FILE = "nfl_state.json"
-NFL_LOCKED_FILE = "nfl_locked_picks.json"
 
 NFL_TEAMS = {
     "ARI": ("Arizona Cardinals", "NFC", "West", "Dome", 21, 0),
@@ -67,7 +67,7 @@ class BlitzEngine:
             "last_calibrated": datetime.now(timezone.utc).isoformat(),
             "calibration_log": [],
         })
-        self.locked_picks = self._load_json(NFL_LOCKED_FILE, {"games": {}})
+        self.vault = SeasonVault()
         self.odds_provider = OddsProvider()
         self.team_stats = {}
         self.elo_ratings = {t: 1500.0 for t in NFL_TEAMS}
@@ -91,10 +91,6 @@ class BlitzEngine:
     def _save_state(self):
         with open(NFL_STATE_FILE, "w") as f:
             json.dump(self.state, f, indent=2)
-
-    def _save_locked(self):
-        with open(NFL_LOCKED_FILE, "w") as f:
-            json.dump(self.locked_picks, f, indent=2)
 
     def fetch_historical_and_elo(self):
         print("[BLITZ-IA] Descargando histórico NFL 2025-26 y 2026-27...")
@@ -309,6 +305,7 @@ class BlitzEngine:
         market_total: float = None,
         custom_qb_adj_home: float = 0.0,
         custom_qb_adj_away: float = 0.0,
+        seed_id: str = None,
     ):
         hs = self.team_stats.get(home_team)
         as_ = self.team_stats.get(away_team)
@@ -366,7 +363,7 @@ class BlitzEngine:
         proj_home_pts = round((proj_total + proj_margin) / 2.0, 1)
         proj_away_pts = round((proj_total - proj_margin) / 2.0, 1)
 
-        rng = np.random.default_rng()
+        rng = np.random.default_rng(abs(hash(seed_id)) % (2**32) if seed_id else None)
         sim_margins = rng.normal(loc=proj_margin, scale=self.state["std_spread"], size=25000)
         sim_totals = rng.normal(loc=proj_total, scale=self.state["std_total"], size=25000)
 
@@ -444,54 +441,18 @@ class BlitzEngine:
 
         ml_imp_h = min(88.0, max(12.0, 50.0 - sp_h * 3.1))
         cands = [
-            {
-                "market": "ML",
-                "side": home,
-                "label": f"{home} gana (ML)",
-                "prob": sim["prob_home_win"],
-                "odds": sim.get("ml_home_odds"),
-                "edge": calc_ev(sim["prob_home_win"], sim.get("ml_home_odds"), ml_imp_h),
-            },
-            {
-                "market": "ML",
-                "side": away,
-                "label": f"{away} gana (ML)",
-                "prob": sim["prob_away_win"],
-                "odds": sim.get("ml_away_odds"),
-                "edge": calc_ev(sim["prob_away_win"], sim.get("ml_away_odds"), 100.0 - ml_imp_h),
-            },
-            {
-                "market": "SPREAD",
-                "side": home,
-                "label": f"{home} {sp_h:+g} (Spread)",
-                "prob": sim["prob_home_cover"],
-                "odds": sim.get("spread_home_odds"),
-                "edge": calc_ev(sim["prob_home_cover"], sim.get("spread_home_odds"), 52.38),
-            },
-            {
-                "market": "SPREAD",
-                "side": away,
-                "label": f"{away} {sp_a:+g} (Spread)",
-                "prob": sim["prob_away_cover"],
-                "odds": sim.get("spread_away_odds"),
-                "edge": calc_ev(sim["prob_away_cover"], sim.get("spread_away_odds"), 52.38),
-            },
-            {
-                "market": "TOTAL",
-                "side": "OVER",
-                "label": f"Over {sim['market_total']} Pts",
-                "prob": sim["prob_over"],
-                "odds": sim.get("over_odds"),
-                "edge": calc_ev(sim["prob_over"], sim.get("over_odds"), 52.38),
-            },
-            {
-                "market": "TOTAL",
-                "side": "UNDER",
-                "label": f"Under {sim['market_total']} Pts",
-                "prob": sim["prob_under"],
-                "odds": sim.get("under_odds"),
-                "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38),
-            },
+            {"market": "ML", "side": home, "label": f"{home} gana (ML)", "prob": sim["prob_home_win"],
+             "odds": sim.get("ml_home_odds"), "edge": calc_ev(sim["prob_home_win"], sim.get("ml_home_odds"), ml_imp_h)},
+            {"market": "ML", "side": away, "label": f"{away} gana (ML)", "prob": sim["prob_away_win"],
+             "odds": sim.get("ml_away_odds"), "edge": calc_ev(sim["prob_away_win"], sim.get("ml_away_odds"), 100.0 - ml_imp_h)},
+            {"market": "SPREAD", "side": home, "label": f"{home} {sp_h:+g} (Spread)", "prob": sim["prob_home_cover"],
+             "odds": sim.get("spread_home_odds"), "edge": calc_ev(sim["prob_home_cover"], sim.get("spread_home_odds"), 52.38)},
+            {"market": "SPREAD", "side": away, "label": f"{away} {sp_a:+g} (Spread)", "prob": sim["prob_away_cover"],
+             "odds": sim.get("spread_away_odds"), "edge": calc_ev(sim["prob_away_cover"], sim.get("spread_away_odds"), 52.38)},
+            {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Pts", "prob": sim["prob_over"],
+             "odds": sim.get("over_odds"), "edge": calc_ev(sim["prob_over"], sim.get("over_odds"), 52.38)},
+            {"market": "TOTAL", "side": "UNDER", "label": f"Under {sim['market_total']} Pts", "prob": sim["prob_under"],
+             "odds": sim.get("under_odds"), "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38)},
         ]
 
         viable = [c for c in cands if c["prob"] >= 53.5 and c["edge"] > 1.0]
@@ -541,10 +502,7 @@ class BlitzEngine:
             l for i, l in enumerate(legs_all)
             if l["prob"] >= 56.5 and ordered[i]["best_pick"].get("edge", 0) > 0
         ]
-        if len(strong_pool) >= 5:
-            risky_legs = strong_pool[: min(7, len(strong_pool))]
-        else:
-            risky_legs = legs_all[: min(5, len(legs_all))]
+        risky_legs = strong_pool[: min(7, len(strong_pool))] if len(strong_pool) >= 5 else legs_all[: min(5, len(legs_all))]
 
         return {
             "confiable": self._summarize_parlay(f"PARLAY BLITZ-IA CONFIABLE (S{week_num})", top3),
@@ -587,9 +545,9 @@ class BlitzEngine:
         odds_api_map = self.odds_provider.get_sport_odds_map("nfl", has_upcoming_games=len(pre_events) > 0)
 
         out = []
-        changed_lock = False
+        vault_dirty = False
         for ev in events:
-            gid = ev["id"]
+            gid = str(ev["id"])
             comp = ev["competitions"][0]
             status_type = comp["status"]["type"]["state"]
             status_detail = comp["status"]["type"]["shortDetail"]
@@ -600,10 +558,15 @@ class BlitzEngine:
             h_score = int(home_c.get("score", 0))
             a_score = int(away_c.get("score", 0))
 
-            if gid in self.locked_picks["games"] and status_type in ["in", "post"]:
-                saved = self.locked_picks["games"][gid]
-                sim = saved["simulation"]
-                best_pick = saved["best_pick"]
+            locked = self.vault.get_game("nfl", gid)
+
+            if status_type in ["in", "post"]:
+                if locked:
+                    sim = locked["simulation"]
+                    best_pick = locked["best_pick"]
+                else:
+                    # Prohibido inventar picks retroactivos después de iniciado o terminado el juego
+                    continue
             else:
                 espn_fb = OddsProvider.extract_espn_fallback(comp)
                 api_q = odds_api_map.get(f"{a_abbr}_{h_abbr}", {})
@@ -611,7 +574,7 @@ class BlitzEngine:
                 mkt_spread = api_q.get("spread_line") if api_q.get("spread_line") is not None else espn_fb["spread_line"]
                 mkt_total = api_q.get("total_line") if api_q.get("total_line") is not None else espn_fb["total_line"]
 
-                sim = self.simulate_matchup(a_abbr, h_abbr, market_spread=mkt_spread, market_total=mkt_total)
+                sim = self.simulate_matchup(a_abbr, h_abbr, market_spread=mkt_spread, market_total=mkt_total, seed_id=gid)
                 if not sim:
                     continue
 
@@ -625,8 +588,8 @@ class BlitzEngine:
                     "under_odds": api_q.get("under_odds") or espn_fb["under_odds"],
                 })
                 best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
-                self.locked_picks["games"][gid] = {"simulation": sim, "best_pick": best_pick}
-                changed_lock = True
+                self.vault.save_game("nfl", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
+                vault_dirty = True
 
             audit_status = self._eval_pick_outcome(best_pick, status_type, h_score, a_score, sim, h_abbr)
             out.append({
@@ -646,11 +609,8 @@ class BlitzEngine:
                 "audit_status": audit_status,
             })
 
-        if changed_lock:
-            if len(self.locked_picks["games"]) > 150:
-                keys = list(self.locked_picks["games"].keys())[-100:]
-                self.locked_picks["games"] = {k: self.locked_picks["games"][k] for k in keys}
-            self._save_locked()
+        if vault_dirty:
+            self.vault.flush()
         return out
 
     def sync_live_schedule_and_audit(self):
@@ -661,32 +621,55 @@ class BlitzEngine:
             self.upcoming_predictions = curr_games
             self.upcoming_parlays = self._build_week_parlays(curr_games, curr_week)
 
-            weeks_blocks = []
+            if curr_games and all(g["status"] == "post" for g in curr_games):
+                self.vault.save_period_snapshot("nfl", str(curr_week), {
+                    "week": curr_week,
+                    "label": "AUDITADA (FINALIZADA)",
+                    "games": curr_games,
+                    "parlays": self.upcoming_parlays,
+                })
+
             if curr_week - 1 >= 1:
                 prev_games = self._fetch_espn_week(curr_week - 1)
                 if prev_games:
-                    weeks_blocks.append({
+                    self.vault.save_period_snapshot("nfl", str(curr_week - 1), {
                         "week": curr_week - 1,
                         "label": "AUDITADA (FINALIZADA)",
                         "games": prev_games,
                         "parlays": self._build_week_parlays(prev_games, curr_week - 1),
                     })
-            weeks_blocks.append({
+
+            # Historial completo de semanas de la temporada guardado en el Gist + semana activa
+            saved_weeks = self.vault.get_all_periods("nfl")
+            past_weeks = []
+            for w_key in sorted(saved_weeks.keys(), key=lambda x: int(x), reverse=True):
+                if int(w_key) >= curr_week:
+                    continue
+                blk = saved_weeks[w_key]
+                past_weeks.append({
+                    "week": blk["week"],
+                    "label": "AUDITADA (FINALIZADA)",
+                    "games": blk["games"],
+                    "parlays": blk["parlays"],
+                })
+
+            active_weeks = [{
                 "week": curr_week,
                 "label": "EN CURSO",
                 "games": curr_games,
                 "parlays": self.upcoming_parlays,
-            })
+            }]
             if curr_week + 1 <= 18:
                 next_games = self._fetch_espn_week(curr_week + 1)
                 if next_games:
-                    weeks_blocks.append({
+                    active_weeks.append({
                         "week": curr_week + 1,
                         "label": "PRÓXIMA (PENDIENTE)",
                         "games": next_games,
                         "parlays": self._build_week_parlays(next_games, curr_week + 1),
                     })
-            self.audit_weeks = weeks_blocks
+
+            self.audit_weeks = past_weeks + active_weeks
         except Exception as e:
             print(f"[WARN] ESPN Schedule Sync: {e}")
 
