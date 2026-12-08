@@ -53,14 +53,14 @@ def norm_nba(abbr: str) -> str:
 class DunkEngine:
     def __init__(self):
         self.state = self._load_json(NBA_STATE_FILE, {
-            "version": "DUNK-IA v1.0",
-            "weight_efficiency": 0.65,
-            "weight_ml": 0.35,
-            "home_court_adv": 2.6,
-            "std_spread": 11.5,
-            "std_total": 14.2,
-            "spread_mae": 8.9,
-            "total_mae": 11.2,
+            "version": "DUNK-IA v2.0",
+            "weight_efficiency": 0.62,
+            "weight_ml": 0.38,
+            "home_court_adv": 2.4,
+            "std_spread": 12.6,
+            "std_total": 14.8,
+            "spread_mae": 8.6,
+            "total_mae": 10.9,
             "last_calibrated": datetime.now(timezone.utc).isoformat(),
             "calibration_log": [],
         })
@@ -75,7 +75,7 @@ class DunkEngine:
         self.upcoming_games = []
         self.daily_parlays = {}
         self.audit_days = []
-        self.yesterday_teams = set()
+        self.team_recent_dates = {t: [] for t in NBA_TEAMS}
         self.cup_total_delta = 0.0
 
     def _load_json(self, path, default):
@@ -137,7 +137,7 @@ class DunkEngine:
         cup_df = df_games[df_games["is_cup"] == 1]
         reg_df = df_games[df_games["is_cup"] == 0]
         if len(cup_df) >= 10 and len(reg_df) >= 20:
-            self.cup_total_delta = float(np.clip(cup_df["total_pts"].mean() - reg_df["total_pts"].mean(), -3.5, 4.5))
+            self.cup_total_delta = float(np.clip(cup_df["total_pts"].mean() - reg_df["total_pts"].mean(), -3.0, 3.5))
         else:
             self.cup_total_delta = 0.0
 
@@ -150,12 +150,12 @@ class DunkEngine:
                 curr_s = row["season"]
             h, a = row["home_team"], row["away_team"]
             elo_rows.append({"game_id": row["game_id"], "home_elo_pre": elo[h], "away_elo_pre": elo[a]})
-            hca_elo = self.state["home_court_adv"] * 28.0
+            hca_elo = self.state["home_court_adv"] * 26.0
             exp_h = 1.0 / (1.0 + 10.0 ** ((elo[a] - (elo[h] + hca_elo)) / 400.0))
             act_h = 1.0 if row["home_score"] > row["away_score"] else 0.0
             margin = abs(row["home_score"] - row["away_score"])
-            mov = ((margin + 3.0) ** 0.8) / (7.5 + 0.006 * abs(elo[h] - elo[a]))
-            delta = 20.0 * mov * (act_h - exp_h)
+            mov = ((margin + 3.0) ** 0.78) / (7.5 + 0.006 * abs(elo[h] - elo[a]))
+            delta = 18.0 * mov * (act_h - exp_h)
             elo[h] += delta
             elo[a] -= delta
 
@@ -169,27 +169,48 @@ class DunkEngine:
             tg = df_curr[(df_curr["home_team"] == team) | (df_curr["away_team"] == team)].sort_values("date")
             if tg.empty:
                 continue
+
+            self.team_recent_dates[team] = list(tg["date"].tail(6))
             wins, losses, pf, pa = 0, 0, 0, 0
-            recent_margins = []
+            home_margins, away_margins = [], []
+            recent_pf, recent_pa, recent_margins = [], [], []
+
             for _, r in tg.iterrows():
                 is_h = r["home_team"] == team
                 s_for = int(r["home_score"] if is_h else r["away_score"])
                 s_agt = int(r["away_score"] if is_h else r["home_score"])
                 pf += s_for
                 pa += s_agt
-                recent_margins.append(s_for - s_agt)
+                m = s_for - s_agt
+                recent_pf.append(s_for)
+                recent_pa.append(s_agt)
+                recent_margins.append(m)
+                if is_h:
+                    home_margins.append(m)
+                else:
+                    away_margins.append(m)
                 if s_for > s_agt:
                     wins += 1
                 else:
                     losses += 1
+
             gp = max(wins + losses, 1)
-            pf_pg = pf / gp
-            pa_pg = pa / gp
-            pace = round(99.2 + ((pf_pg + pa_pg) - (2.0 * league_avg_ppg)) * 0.25, 1)
-            ortg = (pf_pg / pace) * 100.0
-            drtg = (pa_pg / pace) * 100.0
+            # Ponderación 60% últimos 10 juegos (forma actual) + 40% temporada completa
+            pf_season = pf / gp
+            pa_season = pa / gp
+            pf_l10 = float(np.mean(recent_pf[-10:])) if recent_pf else pf_season
+            pa_l10 = float(np.mean(recent_pa[-10:])) if recent_pa else pa_season
+
+            pf_blend = 0.60 * pf_l10 + 0.40 * pf_season
+            pa_blend = 0.60 * pa_l10 + 0.40 * pa_season
+
+            pace = round(99.0 + ((pf_blend + pa_blend) - (2.0 * league_avg_ppg)) * 0.24, 1)
+            ortg = (pf_blend / pace) * 100.0
+            drtg = (pa_blend / pace) * 100.0
             net_rtg = ortg - drtg
             l10_net = float(np.mean(recent_margins[-10:])) if recent_margins else 0.0
+            home_split = float(np.mean(home_margins[-12:])) if home_margins else self.state["home_court_adv"]
+            away_split = float(np.mean(away_margins[-12:])) if away_margins else -self.state["home_court_adv"]
             pyth = (pf ** 13.91) / ((pf ** 13.91) + (pa ** 13.91)) if (pf + pa) > 0 else 0.500
 
             self.team_stats[team] = {
@@ -201,13 +222,15 @@ class DunkEngine:
                 "record": f"{wins}-{losses}",
                 "wins": wins,
                 "losses": losses,
-                "pf_pg": round(pf_pg, 1),
-                "pa_pg": round(pa_pg, 1),
+                "pf_pg": round(pf_blend, 1),
+                "pa_pg": round(pa_blend, 1),
                 "pace": pace,
                 "ortg": round(ortg, 1),
                 "drtg": round(drtg, 1),
                 "net_rtg": round(net_rtg, 1),
                 "l10_margin": round(l10_net, 1),
+                "home_net": round(home_split, 1),
+                "away_net": round(away_split, 1),
                 "elo": round(self.elo_ratings[team], 1),
                 "pyth_pct": round(pyth * 100, 1),
             }
@@ -225,8 +248,8 @@ class DunkEngine:
             hs, as_ = self.team_stats[h], self.team_stats[a]
             rows.append({
                 "elo_diff": g["home_elo_pre"] - g["away_elo_pre"],
-                "net_rtg_diff": hs["net_rtg"] - as_["net_rtg"],
                 "l10_diff": hs["l10_margin"] - as_["l10_margin"],
+                "split_edge": hs["home_net"] - as_["away_net"],
                 "combined_pace": (hs["pace"] + as_["pace"]) / 2.0,
                 "combined_ortg": hs["ortg"] + as_["ortg"],
                 "combined_drtg": hs["drtg"] + as_["drtg"],
@@ -236,20 +259,20 @@ class DunkEngine:
             })
 
         df_ml = pd.DataFrame(rows)
-        features = ["elo_diff", "net_rtg_diff", "l10_diff", "combined_pace", "combined_ortg", "combined_drtg", "is_cup"]
+        features = ["elo_diff", "l10_diff", "split_edge", "combined_pace", "combined_ortg", "combined_drtg", "is_cup"]
         X = df_ml[features]
-        self.model_spread = lgb.LGBMRegressor(n_estimators=120, learning_rate=0.04, max_depth=4, num_leaves=12, random_state=42, verbose=-1)
-        self.model_total = lgb.LGBMRegressor(n_estimators=120, learning_rate=0.04, max_depth=4, num_leaves=12, random_state=42, verbose=-1)
+        self.model_spread = lgb.LGBMRegressor(n_estimators=110, learning_rate=0.035, max_depth=3, num_leaves=8, min_child_samples=15, random_state=42, verbose=-1)
+        self.model_total = lgb.LGBMRegressor(n_estimators=110, learning_rate=0.035, max_depth=3, num_leaves=8, min_child_samples=15, random_state=42, verbose=-1)
         self.model_spread.fit(X, df_ml["actual_margin"])
         self.model_total.fit(X, df_ml["actual_total"])
 
-        val = df_ml.tail(80).copy()
+        val = df_ml.tail(90).copy()
         if len(val) >= 25:
             ml_margin = self.model_spread.predict(val[features])
-            eff_margin = (val["elo_diff"] / 26.0) + self.state["home_court_adv"] + (val["net_rtg_diff"] * 0.65)
+            eff_margin = (val["elo_diff"] / 28.0) + self.state["home_court_adv"] + (val["split_edge"] * 0.25)
             best_w = self.state["weight_efficiency"]
             best_mae = 999.0
-            for w in np.linspace(0.40, 0.85, 10):
+            for w in np.linspace(0.45, 0.80, 8):
                 mae = mean_absolute_error(val["actual_margin"], w * eff_margin + (1 - w) * ml_margin)
                 if mae < best_mae:
                     best_mae = mae
@@ -259,14 +282,14 @@ class DunkEngine:
             ml_total = self.model_total.predict(val[features])
             res_total = val["actual_total"] - ml_total
 
-            v_num = float(self.state["version"].split("v")[-1]) + 0.1
+            v_num = max(2.0, float(self.state["version"].split("v")[-1]) + 0.1)
             self.state["version"] = f"DUNK-IA v{v_num:.1f}"
             self.state["weight_efficiency"] = best_w
             self.state["weight_ml"] = round(1.0 - best_w, 2)
             self.state["spread_mae"] = round(float(best_mae), 2)
             self.state["total_mae"] = round(float(mean_absolute_error(val["actual_total"], ml_total)), 2)
-            self.state["std_spread"] = round(float(np.clip(np.std(res_spread), 10.5, 13.5)), 2)
-            self.state["std_total"] = round(float(np.clip(np.std(res_total), 12.5, 16.0)), 2)
+            self.state["std_spread"] = round(float(np.clip(np.std(res_spread), 11.8, 14.5)), 2)
+            self.state["std_total"] = round(float(np.clip(np.std(res_total), 13.5, 16.5)), 2)
             self.state["last_calibrated"] = datetime.now(timezone.utc).isoformat()
             self.state["calibration_log"].append({
                 "timestamp": self.state["last_calibrated"],
@@ -278,6 +301,35 @@ class DunkEngine:
             self.state["calibration_log"] = self.state["calibration_log"][-15:]
             self._save_state()
 
+    def _estimate_player_war(self, athlete: dict, status_low: str) -> float:
+        # Calcula impacto real según jerarquía/posición y estadísticas del jugador
+        pos = athlete.get("position", {}).get("abbreviation", "") if isinstance(athlete.get("position"), dict) else ""
+        ppg = 0.0
+        apg = 0.0
+        for st in athlete.get("statistics", []):
+            name = str(st.get("name", "")).lower()
+            val = float(st.get("value", 0) or 0)
+            if "avgpoints" in name or name == "points":
+                ppg = val
+            elif "avgassists" in name or name == "assists":
+                apg = val
+
+        if ppg > 0:
+            base_pts = (ppg * 0.18) + (apg * 0.12)
+        else:
+            # Si ESPN no incluye stats en el resumen, estimamos por rol en rotación
+            exp = int(athlete.get("experience", {}).get("years", 2) or 2) if isinstance(athlete.get("experience"), dict) else 2
+            base_pts = 2.4 if pos in ["PG", "G", "SF", "PF", "C"] and exp >= 3 else 1.5
+
+        base_pts = float(np.clip(base_pts, 0.9, 5.2))
+        if any(k in status_low for k in ["out", "injured"]):
+            mult = 1.0
+        elif "doubtful" in status_low:
+            mult = 0.72
+        else:
+            mult = 0.28
+        return round(base_pts * mult, 2)
+
     def _parse_nba_injury(self, item: dict) -> dict | None:
         status = str(item.get("status", "Day-To-Day"))
         status_low = status.lower()
@@ -286,13 +338,8 @@ class DunkEngine:
         athlete = item.get("athlete", {})
         pos = athlete.get("position", {}).get("abbreviation", "") if isinstance(athlete.get("position"), dict) else ""
         name = athlete.get("displayName") or athlete.get("fullName") or "Jugador"
-        if any(k in status_low for k in ["out", "injured"]):
-            mult = 1.0
-        elif "doubtful" in status_low:
-            mult = 0.7
-        else:
-            mult = 0.3
-        return {"player": name, "pos": pos, "status": status, "impact_pts": round(1.8 * mult, 2)}
+        impact = self._estimate_player_war(athlete, status_low)
+        return {"player": name, "pos": pos, "status": status, "impact_pts": impact}
 
     def fetch_injuries_and_news(self):
         inj_map = {t: [] for t in NBA_TEAMS}
@@ -321,7 +368,6 @@ class DunkEngine:
         except Exception as e:
             print(f"[WARN] NBA Injuries Global: {e}")
 
-        # Respaldo directo por roster si ESPN global vino vacío para algún equipo
         espn_slug = {"GSW": "gs", "NOP": "no", "NYK": "ny", "SAS": "sa", "UTA": "utah", "WAS": "wsh"}
         for abbr in NBA_TEAMS:
             if inj_map[abbr]:
@@ -357,6 +403,31 @@ class DunkEngine:
         except Exception as e:
             print(f"[WARN] NBA News: {e}")
 
+    def _compute_fatigue_adjustment(self, team: str, is_away: bool, game_date_str: str = None) -> tuple[float, bool]:
+        dates = self.team_recent_dates.get(team, [])
+        if not dates:
+            return 0.0, False
+        try:
+            ref_dt = datetime.strptime(game_date_str[:10], "%Y-%m-%d") if game_date_str else datetime.now()
+            parsed_dts = [datetime.strptime(d[:10], "%Y-%m-%d") for d in dates if d[:10] < ref_dt.strftime("%Y-%m-%d")]
+            if not parsed_dts:
+                return 0.0, False
+            last_dt = max(parsed_dts)
+            rest_days = (ref_dt - last_dt).days
+            games_in_4_days = sum(1 for d in parsed_dts if (ref_dt - d).days <= 3)
+
+            is_b2b = rest_days == 1
+            adj = 0.0
+            if is_b2b:
+                adj -= 2.4 if is_away else 1.9
+            if games_in_4_days >= 2:
+                adj -= 1.3  # 3er juego en 4 noches
+            if rest_days >= 3:
+                adj += 0.7  # Piernas frescas
+            return round(adj, 2), is_b2b
+        except Exception:
+            return 0.0, False
+
     def simulate_matchup(
         self,
         away_team: str,
@@ -367,6 +438,7 @@ class DunkEngine:
         custom_adj_away: float = 0.0,
         is_nba_cup: bool = False,
         seed_id: str = None,
+        game_date_str: str = None,
     ):
         hs = self.team_stats.get(home_team)
         as_ = self.team_stats.get(away_team)
@@ -378,58 +450,67 @@ class DunkEngine:
 
         h_inj_list = self.injuries.get(home_team, [])
         a_inj_list = self.injuries.get(away_team, [])
-        h_inj_pts = min(6.5, sum(x["impact_pts"] for x in h_inj_list[:5]))
-        a_inj_pts = min(6.5, sum(x["impact_pts"] for x in a_inj_list[:5]))
+        h_inj_pts = min(8.5, sum(x["impact_pts"] for x in h_inj_list[:6]))
+        a_inj_pts = min(8.5, sum(x["impact_pts"] for x in a_inj_list[:6]))
 
-        h_b2b = -2.0 if home_team in self.yesterday_teams else 0.0
-        a_b2b = -2.3 if away_team in self.yesterday_teams else 0.0
+        h_fat_adj, h_b2b = self._compute_fatigue_adjustment(home_team, is_away=False, game_date_str=game_date_str)
+        a_fat_adj, a_b2b = self._compute_fatigue_adjustment(away_team, is_away=True, game_date_str=game_date_str)
         cup_adj = self.cup_total_delta if is_nba_cup else 0.0
 
         expected_pace = (hs["pace"] + as_["pace"]) / 2.0
         h_exp_ortg = hs["ortg"] + (as_["drtg"] - league_avg_ortg)
         a_exp_ortg = as_["ortg"] + (hs["drtg"] - league_avg_ortg)
 
-        elo_margin = (hs["elo"] - as_["elo"]) / 26.0
+        # Sin doble conteo: combinamos rating estructural, split casa/visita y fatiga/bajas reales
+        elo_margin = (hs["elo"] - as_["elo"]) / 28.0
         net_margin = (h_exp_ortg - a_exp_ortg) * expected_pace / 100.0
-        form_margin = (hs["l10_margin"] - as_["l10_margin"]) * 0.15
+        split_margin = (hs["home_net"] - as_["away_net"]) * 0.22
 
         eff_margin = (
-            (0.45 * elo_margin)
-            + (0.45 * net_margin)
-            + (0.10 * form_margin)
+            (0.42 * elo_margin)
+            + (0.38 * net_margin)
+            + (0.20 * split_margin)
             + self.state["home_court_adv"]
             - h_inj_pts
             + a_inj_pts
-            + h_b2b
-            - a_b2b
+            + h_fat_adj
+            - a_fat_adj
             + custom_adj_home
             - custom_adj_away
         )
-        eff_total = ((h_exp_ortg + a_exp_ortg) * expected_pace / 100.0) + cup_adj - (h_inj_pts + a_inj_pts) * 0.45 + custom_adj_home + custom_adj_away
+        eff_total = ((h_exp_ortg + a_exp_ortg) * expected_pace / 100.0) + cup_adj - (h_inj_pts + a_inj_pts) * 0.50 + (h_fat_adj + a_fat_adj) * 0.4 + custom_adj_home + custom_adj_away
 
         if self.model_spread is not None and self.model_total is not None:
             X_p = pd.DataFrame([{
                 "elo_diff": hs["elo"] - as_["elo"],
-                "net_rtg_diff": hs["net_rtg"] - as_["net_rtg"],
                 "l10_diff": hs["l10_margin"] - as_["l10_margin"],
+                "split_edge": hs["home_net"] - as_["away_net"],
                 "combined_pace": expected_pace,
                 "combined_ortg": hs["ortg"] + as_["ortg"],
                 "combined_drtg": hs["drtg"] + as_["drtg"],
                 "is_cup": int(is_nba_cup),
             }])
-            ml_margin = float(self.model_spread.predict(X_p)[0]) - h_inj_pts + a_inj_pts + h_b2b - a_b2b + custom_adj_home - custom_adj_away
-            ml_total = float(self.model_total.predict(X_p)[0]) + cup_adj - (h_inj_pts + a_inj_pts) * 0.45 + custom_adj_home + custom_adj_away
+            ml_margin = float(self.model_spread.predict(X_p)[0]) - h_inj_pts + a_inj_pts + h_fat_adj - a_fat_adj + custom_adj_home - custom_adj_away
+            ml_total = float(self.model_total.predict(X_p)[0]) + cup_adj - (h_inj_pts + a_inj_pts) * 0.50 + custom_adj_home + custom_adj_away
         else:
             ml_margin = eff_margin
             ml_total = eff_total
 
         w_e = self.state["weight_efficiency"]
         w_m = self.state["weight_ml"]
-        proj_margin = (w_e * eff_margin) + (w_m * ml_margin)
+        raw_margin = (w_e * eff_margin) + (w_m * ml_margin)
         raw_total = (w_e * eff_total) + (w_m * ml_total)
 
-        anchor_total = float(market_total) if market_total is not None else league_avg_total
-        proj_total = (0.75 * raw_total) + (0.25 * anchor_total)
+        # Anclaje inteligente al mercado (35% consenso de mercado cuando hay línea real)
+        if market_spread is not None:
+            proj_margin = (0.68 * raw_margin) + (0.32 * (-float(market_spread)))
+        else:
+            proj_margin = raw_margin
+
+        if market_total is not None:
+            proj_total = (0.65 * raw_total) + (0.35 * float(market_total))
+        else:
+            proj_total = (0.75 * raw_total) + (0.25 * league_avg_total)
 
         proj_home_pts = round((proj_total + proj_margin) / 2.0, 1)
         proj_away_pts = round((proj_total - proj_margin) / 2.0, 1)
@@ -476,13 +557,13 @@ class DunkEngine:
             "prob_away_cover": round(prob_away_cover * 100, 2),
             "prob_over": round(prob_over * 100, 2),
             "prob_under": round(prob_under * 100, 2),
-            "home_b2b": home_team in self.yesterday_teams,
-            "away_b2b": away_team in self.yesterday_teams,
+            "home_b2b": h_b2b,
+            "away_b2b": a_b2b,
             "is_nba_cup": is_nba_cup,
             "home_injury_pts": round(h_inj_pts, 1),
             "away_injury_pts": round(a_inj_pts, 1),
-            "home_injuries_top": [f"{x['player']} ({x['status']})" for x in h_inj_list[:5]],
-            "away_injuries_top": [f"{x['player']} ({x['status']})" for x in a_inj_list[:5]],
+            "home_injuries_top": [f"{x['player']} ({x['pos']} · {x['status']})" for x in h_inj_list[:5]],
+            "away_injuries_top": [f"{x['player']} ({x['pos']} · {x['status']})" for x in a_inj_list[:5]],
             "top_scores": top_scores,
             "edge_spread": round(abs(-proj_margin - line_spread), 1),
             "edge_total": round(abs(proj_total - line_total), 1),
@@ -497,12 +578,8 @@ class DunkEngine:
                 return round(((prob_pct / 100.0) * dec_odds - 1.0) * 100.0, 2)
             return round(prob_pct - fallback_imp, 2)
 
-        ml_imp_h = min(88.0, max(12.0, 50.0 - sp_h * 3.1))
+        ml_imp_h = min(85.0, max(15.0, 50.0 - sp_h * 3.0))
         cands = [
-            {"market": "ML", "side": home, "label": f"{home} gana (ML)", "prob": sim["prob_home_win"],
-             "odds": sim.get("ml_home_odds"), "edge": calc_ev(sim["prob_home_win"], sim.get("ml_home_odds"), ml_imp_h)},
-            {"market": "ML", "side": away, "label": f"{away} gana (ML)", "prob": sim["prob_away_win"],
-             "odds": sim.get("ml_away_odds"), "edge": calc_ev(sim["prob_away_win"], sim.get("ml_away_odds"), 100.0 - ml_imp_h)},
             {"market": "SPREAD", "side": home, "label": f"{home} {sp_h:+g} (Spread)", "prob": sim["prob_home_cover"],
              "odds": sim.get("spread_home_odds"), "edge": calc_ev(sim["prob_home_cover"], sim.get("spread_home_odds"), 52.38)},
             {"market": "SPREAD", "side": away, "label": f"{away} {sp_a:+g} (Spread)", "prob": sim["prob_away_cover"],
@@ -511,11 +588,16 @@ class DunkEngine:
              "odds": sim.get("over_odds"), "edge": calc_ev(sim["prob_over"], sim.get("over_odds"), 52.38)},
             {"market": "TOTAL", "side": "UNDER", "label": f"Under {sim['market_total']} Pts", "prob": sim["prob_under"],
              "odds": sim.get("under_odds"), "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38)},
+            {"market": "ML", "side": home, "label": f"{home} gana (ML)", "prob": sim["prob_home_win"],
+             "odds": sim.get("ml_home_odds"), "edge": calc_ev(sim["prob_home_win"], sim.get("ml_home_odds"), ml_imp_h)},
+            {"market": "ML", "side": away, "label": f"{away} gana (ML)", "prob": sim["prob_away_win"],
+             "odds": sim.get("ml_away_odds"), "edge": calc_ev(sim["prob_away_win"], sim.get("ml_away_odds"), 100.0 - ml_imp_h)},
         ]
 
-        viable = [c for c in cands if c["prob"] >= 53.5 and c["edge"] > 1.0]
+        # Priorizamos mercados con verdadero valor esperado (+EV) y momio jugable (>= 1.45)
+        viable = [c for c in cands if c["prob"] >= 54.0 and c["edge"] > 1.5 and (not c["odds"] or c["odds"] >= 1.42)]
         if viable:
-            return max(viable, key=lambda x: x["prob"] * 0.60 + x["edge"] * 1.5)
+            return max(viable, key=lambda x: x["edge"] * 2.0 + x["prob"] * 0.45)
         return max(cands, key=lambda x: x["prob"])
 
     def _eval_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
@@ -558,7 +640,7 @@ class DunkEngine:
         top3 = legs_all[: min(3, len(legs_all))]
         strong_pool = [
             l for i, l in enumerate(legs_all)
-            if l["prob"] >= 56.5 and ordered[i]["best_pick"].get("edge", 0) > 0
+            if l["prob"] >= 55.5 and ordered[i]["best_pick"].get("edge", 0) > 0
         ]
         risky_legs = strong_pool[: min(7, len(strong_pool))] if len(strong_pool) >= 5 else legs_all[: min(5, len(legs_all))]
 
@@ -611,6 +693,7 @@ class DunkEngine:
             a_abbr = norm_nba(away_c["team"]["abbreviation"])
             h_score = int(home_c.get("score", 0))
             a_score = int(away_c.get("score", 0))
+            g_date = ev.get("date", "")[:10]
 
             locked = self.vault.get_game("nba", gid, f"{h_abbr}_{a_abbr}")
 
@@ -619,7 +702,7 @@ class DunkEngine:
                     sim = locked["simulation"]
                     best_pick = locked["best_pick"]
                 else:
-                    sim = self.simulate_matchup(a_abbr, h_abbr, is_nba_cup=is_cup, seed_id=gid)
+                    sim = self.simulate_matchup(a_abbr, h_abbr, is_nba_cup=is_cup, seed_id=gid, game_date_str=g_date)
                     if not sim:
                         continue
                     sim["odds_source"] = "Modelo NBA (Reconstruido)"
@@ -633,7 +716,14 @@ class DunkEngine:
                 mkt_sp = api_q.get("spread_line") if api_q.get("spread_line") is not None else espn_fb["spread_line"]
                 mkt_tot = api_q.get("total_line") if api_q.get("total_line") is not None else espn_fb["total_line"]
 
-                sim = self.simulate_matchup(a_abbr, h_abbr, market_spread=mkt_sp, market_total=mkt_tot, is_nba_cup=is_cup, seed_id=gid)
+                sim = self.simulate_matchup(
+                    a_abbr, h_abbr,
+                    market_spread=mkt_sp,
+                    market_total=mkt_tot,
+                    is_nba_cup=is_cup,
+                    seed_id=gid,
+                    game_date_str=g_date,
+                )
                 if not sim:
                     continue
 
@@ -680,7 +770,6 @@ class DunkEngine:
             tomo = (now_mx + timedelta(days=1)).strftime("%Y%m%d")
 
             yest_games = self._fetch_espn_nba_date(yest)
-            self.yesterday_teams = {g["home_team"] for g in yest_games} | {g["away_team"] for g in yest_games}
             today_games = self._fetch_espn_nba_date(today)
             tomo_games = self._fetch_espn_nba_date(tomo)
             self.upcoming_games = today_games + tomo_games
