@@ -52,10 +52,21 @@ class SeasonVault:
             "Accept": "application/vnd.github+json",
         }
 
-    def _load_from_gist_or_local(self) -> dict:
+    def _normalize_structure(self, payload: dict) -> dict:
         season = current_season_tag()
-        payload = None
+        if not isinstance(payload, dict) or payload.get("season") != season:
+            payload = self._default_payload()
+        for sp in ["nba", "nhl"]:
+            payload.setdefault(sp, {"games": {}, "days": {}})
+            payload[sp].setdefault("games", {})
+            payload[sp].setdefault("days", {})
+        payload.setdefault("nfl", {"games": {}, "weeks": {}})
+        payload["nfl"].setdefault("games", {})
+        payload["nfl"].setdefault("weeks", {})
+        return payload
 
+    def _load_from_gist_or_local(self) -> dict:
+        payload = None
         if self.gist_id and self.gist_token:
             try:
                 r = requests.get(f"https://api.github.com/gists/{self.gist_id}", headers=self._headers(), timeout=10)
@@ -74,19 +85,14 @@ class SeasonVault:
             except Exception:
                 pass
 
-        if not isinstance(payload, dict) or payload.get("season") != season:
-            payload = self._default_payload()
-            self._persist(payload)
+        return self._normalize_structure(payload or self._default_payload())
 
-        for sp in ["nba", "nhl"]:
-            payload.setdefault(sp, {"games": {}, "days": {}})
-            payload[sp].setdefault("games", {})
-            payload[sp].setdefault("days", {})
-        payload.setdefault("nfl", {"games": {}, "weeks": {}})
-        payload["nfl"].setdefault("games", {})
-        payload["nfl"].setdefault("weeks", {})
-
-        return payload
+    def reload(self):
+        """Relee el Gist desde GitHub para respetar cualquier edición manual."""
+        with self._lock:
+            fresh = self._load_from_gist_or_local()
+            if fresh:
+                self.data = fresh
 
     def _persist(self, payload: dict = None):
         target = payload if payload is not None else self.data
@@ -115,7 +121,6 @@ class SeasonVault:
                 return games[str(game_id)]
             if matchup_key and matchup_key in games:
                 return games[matchup_key]
-            # Búsqueda por equipos en caso de que el ID numérico de ESPN difiera
             if matchup_key and "_" in matchup_key:
                 h_target, a_target = matchup_key.split("_", 1)
                 for rec in games.values():
@@ -126,6 +131,9 @@ class SeasonVault:
 
     def save_game(self, sport: str, game_id: str, record: dict, flush: bool = False):
         with self._lock:
+            # Si ya existe en el Gist, NUNCA se sobrescribe
+            if str(game_id) in self.data[sport]["games"]:
+                return
             self.data[sport]["games"][str(game_id)] = record
             if flush:
                 self._persist()
@@ -133,6 +141,10 @@ class SeasonVault:
     def save_period_snapshot(self, sport: str, period_key: str, snapshot: dict):
         bucket = "weeks" if sport == "nfl" else "days"
         with self._lock:
+            # Si la jornada/semana ya fue guardada como AUDITADA, no se vuelve a alterar
+            existing = self.data[sport][bucket].get(str(period_key))
+            if existing and existing.get("games"):
+                return
             self.data[sport][bucket][str(period_key)] = snapshot
             self._persist()
 
