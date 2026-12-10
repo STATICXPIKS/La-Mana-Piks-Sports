@@ -713,19 +713,14 @@ class BlitzEngine:
 
     def sync_live_schedule_and_audit(self):
         try:
+            self.vault.reload()
             r_curr = requests.get("https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard", timeout=8)
             curr_week = int(r_curr.json().get("week", {}).get("number", 13))
             curr_games = self._fetch_espn_week(curr_week)
-            next_games = self._fetch_espn_week(curr_week + 1) if curr_week + 1 <= 18 else []
 
-            pending_curr = [g for g in curr_games if g["status"] == "pre"]
-            if len(pending_curr) <= 2 and next_games:
-                self.upcoming_predictions = pending_curr + next_games
-                target_week = next_games[0]["week"] if not pending_curr else curr_week
-                self.upcoming_parlays = self._build_week_parlays(self.upcoming_predictions, target_week)
-            else:
-                self.upcoming_predictions = [g for g in curr_games if g["status"] != "post"] or curr_games
-                self.upcoming_parlays = self._build_week_parlays(self.upcoming_predictions, curr_week)
+            # Solo muestra y congela la semana en curso (no anticipa curr_week + 1 sin momios ni bajas reales)
+            self.upcoming_predictions = [g for g in curr_games if g["status"] != "post"] or curr_games
+            self.upcoming_parlays = self._build_week_parlays(self.upcoming_predictions, curr_week)
 
             if curr_games and all(g["status"] == "post" for g in curr_games):
                 self.vault.save_period_snapshot("nfl", str(curr_week), {
@@ -764,13 +759,6 @@ class BlitzEngine:
                 "games": curr_games,
                 "parlays": self._build_week_parlays(curr_games, curr_week),
             }]
-            if next_games:
-                active_weeks.append({
-                    "week": curr_week + 1,
-                    "label": "PRÓXIMA (PENDIENTE)",
-                    "games": next_games,
-                    "parlays": self._build_week_parlays(next_games, curr_week + 1),
-                })
 
             self.audit_weeks = past_weeks + active_weeks
         except Exception as e:
