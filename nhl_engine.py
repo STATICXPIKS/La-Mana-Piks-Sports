@@ -428,7 +428,7 @@ class FrostEngine:
             return round(prob_pct - fallback_imp, 2)
 
         ml_imp_h = 57.5 if pl_h < 0 else 42.5
-        pl_imp_h = 41.0 if pl_h < 0 else 61.5
+        pl_imp_h = 41.0 if pl_h < 0 else 68.5
 
         cands = [
             {"market": "ML", "side": home, "label": f"{home} gana (ML)", "prob": sim["prob_home_win"],
@@ -450,7 +450,7 @@ class FrostEngine:
                  "odds": sim.get("under_odds"), "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38)},
             ])
 
-        viable = [c for c in cands if c["prob"] >= 53.5 and c["edge"] > 1.0]
+        viable = [c for c in cands if c["prob"] >= 54.5 and c["edge"] > 1.0]
         if viable:
             return max(viable, key=lambda x: x["prob"] * 0.65 + x["edge"] * 1.2)
         return max(cands, key=lambda x: x["prob"])
@@ -557,7 +557,7 @@ class FrostEngine:
                 else:
                     continue
             else:
-                espn_fb = OddsProvider.extract_espn_fallback(comp)
+                espn_fb = OddsProvider.extract_espn_fallback(comp, "nhl")
                 api_q = odds_api_map.get(f"{a_abbr}_{h_abbr}", {})
 
                 mkt_pl = api_q.get("spread_line") if api_q.get("spread_line") is not None else espn_fb["spread_line"]
