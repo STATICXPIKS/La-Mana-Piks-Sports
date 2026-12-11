@@ -530,15 +530,20 @@ class BlitzEngine:
              "odds": sim.get("spread_home_odds"), "edge": calc_ev(sim["prob_home_cover"], sim.get("spread_home_odds"), 52.38)},
             {"market": "SPREAD", "side": away, "label": f"{away} {sp_a:+g} (Spread)", "prob": sim["prob_away_cover"],
              "odds": sim.get("spread_away_odds"), "edge": calc_ev(sim["prob_away_cover"], sim.get("spread_away_odds"), 52.38)},
-            {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Pts", "prob": sim["prob_over"],
-             "odds": sim.get("over_odds"), "edge": calc_ev(sim["prob_over"], sim.get("over_odds"), 52.38)},
-            {"market": "TOTAL", "side": "UNDER", "label": f"Under {sim['market_total']} Pts", "prob": sim["prob_under"],
-             "odds": sim.get("under_odds"), "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38)},
         ]
 
-        viable = [c for c in cands if c["prob"] >= 53.5 and c["edge"] > 1.0]
+        # Solo incluye Over/Under si hay desviación real >= 3.5 pts respecto a la línea
+        if abs(sim["proj_total"] - sim["market_total"]) >= 3.5:
+            cands.extend([
+                {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Pts", "prob": sim["prob_over"],
+                 "odds": sim.get("over_odds"), "edge": calc_ev(sim["prob_over"], sim.get("over_odds"), 52.38)},
+                {"market": "TOTAL", "side": "UNDER", "label": f"Under {sim['market_total']} Pts", "prob": sim["prob_under"],
+                 "odds": sim.get("under_odds"), "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38)},
+            ])
+
+        viable = [c for c in cands if c["prob"] >= 54.5 and c["edge"] > 1.0]
         if viable:
-            return max(viable, key=lambda x: x["prob"] * 0.60 + x["edge"] * 1.5)
+            return max(viable, key=lambda x: x["prob"] * 0.65 + x["edge"] * 1.2)
         return max(cands, key=lambda x: x["prob"])
 
     def _eval_pick_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
@@ -658,7 +663,7 @@ class BlitzEngine:
                     self.vault.save_game("nfl", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
                     vault_dirty = True
             else:
-                espn_fb = OddsProvider.extract_espn_fallback(comp)
+                espn_fb = OddsProvider.extract_espn_fallback(comp, "nfl")
                 api_q = odds_api_map.get(f"{a_abbr}_{h_abbr}", {})
 
                 mkt_spread = api_q.get("spread_line") if api_q.get("spread_line") is not None else espn_fb["spread_line"]
