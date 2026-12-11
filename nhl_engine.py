@@ -270,7 +270,6 @@ class FrostEngine:
                     athlete = item.get("athlete", {})
                     pos = athlete.get("position", {}).get("abbreviation", "")
                     name = athlete.get("displayName", "")
-                    # Solo bajas recientes ("Out"), ignorando "Injured Reserve" ya reflejado en las estadísticas del equipo
                     if status == "Out":
                         impact = 0.22 if pos == "G" else (0.12 if pos in ["C", "LW", "RW"] else 0.08)
                         inj_map[abbr].append({"player": name, "pos": pos, "status": status, "impact_pts": impact})
@@ -441,7 +440,6 @@ class FrostEngine:
              "odds": sim.get("spread_away_odds"), "edge": calc_ev(sim["prob_away_pl"], sim.get("spread_away_odds"), 100.0 - pl_imp_h)},
         ]
 
-        # Solo habilita Totales (Over/Under) si la desviación proyectada es >= 0.85 goles
         if edge_tot >= 0.85:
             cands.extend([
                 {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Goles", "prob": sim["prob_over"],
@@ -492,12 +490,12 @@ class FrostEngine:
                 "final_score": f"{g['home_score']}-{g['away_score']}" if g["status"] == "post" else "",
             })
 
-        high_conf_pool = [l for l in legs_all if l["prob"] >= 60.0]
+        high_conf_pool = [l for l in legs_all if l["prob"] >= 63.0]
 
-        # Parlay Confiable: 3 piernas prob >= 60% (o las 3 más seguras disponibles)
+        # Parlay Confiable: 3 piernas prob >= 63% (o las 3 más seguras disponibles)
         top3 = high_conf_pool[:3] if len(high_conf_pool) >= 3 else legs_all[: min(3, len(legs_all))]
 
-        # Parlay Arriesgado: 5, 6 o máximo 7 piernas estrictamente con prob >= 60%
+        # Parlay Arriesgado: 5, 6 o máximo 7 piernas estrictamente con prob >= 63%
         if len(high_conf_pool) >= 5:
             risky_legs = high_conf_pool[: min(7, len(high_conf_pool))]
         else:
