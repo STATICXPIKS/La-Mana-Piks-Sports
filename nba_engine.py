@@ -632,12 +632,12 @@ class DunkEngine:
                 "final_score": f"{g['home_score']}-{g['away_score']}" if g["status"] == "post" else "",
             })
 
-        high_conf_pool = [l for l in legs_all if l["prob"] >= 60.0]
+        high_conf_pool = [l for l in legs_all if l["prob"] >= 63.0]
 
-        # Parlay Confiable: 3 piernas prob >= 60% (o las 3 más seguras disponibles)
+        # Parlay Confiable: 3 piernas prob >= 63% (o las 3 más seguras disponibles)
         top3 = high_conf_pool[:3] if len(high_conf_pool) >= 3 else legs_all[: min(3, len(legs_all))]
 
-        # Parlay Arriesgado: 5, 6 o máximo 7 piernas estrictamente con prob >= 60%
+        # Parlay Arriesgado: 5, 6 o máximo 7 piernas estrictamente con prob >= 63%
         if len(high_conf_pool) >= 5:
             risky_legs = high_conf_pool[: min(7, len(high_conf_pool))]
         else:
