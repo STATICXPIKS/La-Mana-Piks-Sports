@@ -302,7 +302,6 @@ class DunkEngine:
             self._save_state()
 
     def _estimate_player_war(self, athlete: dict, status_low: str) -> float:
-        # Calcula impacto real según jerarquía/posición y estadísticas del jugador
         pos = athlete.get("position", {}).get("abbreviation", "") if isinstance(athlete.get("position"), dict) else ""
         ppg = 0.0
         apg = 0.0
@@ -317,7 +316,6 @@ class DunkEngine:
         if ppg > 0:
             base_pts = (ppg * 0.18) + (apg * 0.12)
         else:
-            # Si ESPN no incluye stats en el resumen, estimamos por rol en rotación
             exp = int(athlete.get("experience", {}).get("years", 2) or 2) if isinstance(athlete.get("experience"), dict) else 2
             base_pts = 2.4 if pos in ["PG", "G", "SF", "PF", "C"] and exp >= 3 else 1.5
 
@@ -421,9 +419,9 @@ class DunkEngine:
             if is_b2b:
                 adj -= 2.4 if is_away else 1.9
             if games_in_4_days >= 2:
-                adj -= 1.3  # 3er juego en 4 noches
+                adj -= 1.3
             if rest_days >= 3:
-                adj += 0.7  # Piernas frescas
+                adj += 0.7
             return round(adj, 2), is_b2b
         except Exception:
             return 0.0, False
@@ -461,7 +459,6 @@ class DunkEngine:
         h_exp_ortg = hs["ortg"] + (as_["drtg"] - league_avg_ortg)
         a_exp_ortg = as_["ortg"] + (hs["drtg"] - league_avg_ortg)
 
-        # Sin doble conteo: combinamos rating estructural, split casa/visita y fatiga/bajas reales
         elo_margin = (hs["elo"] - as_["elo"]) / 28.0
         net_margin = (h_exp_ortg - a_exp_ortg) * expected_pace / 100.0
         split_margin = (hs["home_net"] - as_["away_net"]) * 0.22
@@ -501,7 +498,6 @@ class DunkEngine:
         raw_margin = (w_e * eff_margin) + (w_m * ml_margin)
         raw_total = (w_e * eff_total) + (w_m * ml_total)
 
-        # Anclaje inteligente al mercado (35% consenso de mercado cuando hay línea real)
         if market_spread is not None:
             proj_margin = (0.68 * raw_margin) + (0.32 * (-float(market_spread)))
         else:
@@ -594,10 +590,10 @@ class DunkEngine:
              "odds": sim.get("ml_away_odds"), "edge": calc_ev(sim["prob_away_win"], sim.get("ml_away_odds"), 100.0 - ml_imp_h)},
         ]
 
-        # Priorizamos mercados con verdadero valor esperado (+EV) y momio jugable (>= 1.45)
-        viable = [c for c in cands if c["prob"] >= 54.0 and c["edge"] > 1.5 and (not c["odds"] or c["odds"] >= 1.42)]
+        # Exige >= 54.5% de probabilidad real para evitar underdogs especulativos en ML
+        viable = [c for c in cands if c["prob"] >= 54.5 and c["edge"] > 1.5 and (not c["odds"] or c["odds"] >= 1.42)]
         if viable:
-            return max(viable, key=lambda x: x["edge"] * 2.0 + x["prob"] * 0.45)
+            return max(viable, key=lambda x: x["prob"] * 0.65 + x["edge"] * 1.2)
         return max(cands, key=lambda x: x["prob"])
 
     def _eval_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
@@ -710,7 +706,7 @@ class DunkEngine:
                     self.vault.save_game("nba", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
                     vault_dirty = True
             else:
-                espn_fb = OddsProvider.extract_espn_fallback(comp)
+                espn_fb = OddsProvider.extract_espn_fallback(comp, "nba")
                 api_q = odds_api_map.get(f"{a_abbr}_{h_abbr}", {})
 
                 mkt_sp = api_q.get("spread_line") if api_q.get("spread_line") is not None else espn_fb["spread_line"]
@@ -764,6 +760,7 @@ class DunkEngine:
 
     def sync_live_schedule_and_audit(self):
         try:
+            self.vault.reload()
             now_mx = datetime.now(timezone(timedelta(hours=-6)))
             yest = (now_mx - timedelta(days=1)).strftime("%Y%m%d")
             today = now_mx.strftime("%Y%m%d")
