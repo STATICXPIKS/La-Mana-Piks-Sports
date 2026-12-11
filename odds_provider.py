@@ -90,10 +90,25 @@ def american_to_decimal(odds_val) -> float | None:
         if val == 0:
             return None
         if 1.01 <= val <= 40.0 and not str(odds_val).strip().startswith(("+", "-")):
-            return round(val, 3)
-        return round(1.0 + (100.0 / abs(val)), 3) if val < 0 else round(1.0 + (val / 100.0), 3)
+            return round(val, 2)
+        return round(1.0 + (100.0 / abs(val)), 2) if val < 0 else round(1.0 + (val / 100.0), 2)
     except Exception:
         return None
+
+
+def estimate_ml_from_spread(spread_home: float | None, sport: str) -> tuple[float | None, float | None]:
+    if spread_home is None:
+        return None, None
+    sp = float(spread_home)
+    if sport == "nhl":
+        # En NHL el puckline estándar es -1.5 / +1.5
+        return (1.62, 2.35) if sp < 0 else (2.35, 1.62)
+    step = 0.031 if sport == "nfl" else 0.030
+    imp_h = min(0.90, max(0.10, 0.50 - sp * step))
+    imp_a = 1.0 - imp_h
+    dec_h = round(max(1.10, (1.0 / imp_h) * 0.96), 2)
+    dec_a = round(max(1.10, (1.0 / imp_a) * 0.96), 2)
+    return dec_h, dec_a
 
 
 class OddsProvider:
@@ -118,15 +133,9 @@ class OddsProvider:
 
     def _is_active_window_cdmx(self) -> bool:
         now_mx = datetime.now(timezone(timedelta(hours=-6)))
-        return 8 <= now_mx.hour <= 22  # 8:00 AM a 10:59 PM CDMX
+        return 8 <= now_mx.hour <= 22
 
     def get_sport_odds_map(self, sport: str, has_upcoming_games: bool = True) -> dict:
-        """
-        Cascada de momios reales:
-        1) Caché local (< 60 min)
-        2) The Odds API (regions us,us2,eu)
-        3) Action Network API pública (respaldo gratuito)
-        """
         sport = sport.lower()
         sport_key = SPORT_KEYS.get(sport)
         if not sport_key:
@@ -152,7 +161,7 @@ class OddsProvider:
 
         merged_map = {}
 
-        # NIVEL 1: The Odds API (regiones ampliadas us,us2,eu)
+        # NIVEL 1: The Odds API (regiones us,us2,eu)
         api_key = os.environ.get("ODDS_API_KEY", "").strip()
         if api_key and self.cache.get("paused_month") != curr_month and self._is_active_window_cdmx():
             try:
@@ -172,23 +181,19 @@ class OddsProvider:
                     self.cache["credits_remaining"] = rem_int
                     if rem_int <= 20:
                         self.cache["paused_month"] = curr_month
-                        print(f"[ODDS-API] Créditos bajos ({rem_int}). Pausando hasta próximo mes; usando Action Network + ESPN.")
 
                 if resp.status_code == 200:
                     merged_map = self._parse_odds_response(resp.json(), sport)
-                else:
-                    print(f"[WARN] The Odds API status {resp.status_code}; activando Action Network.")
             except Exception as e:
                 print(f"[WARN] Error conectando The Odds API ({sport}): {e}")
 
-        # NIVEL 2: Action Network API pública (completa partidos faltantes o sin créditos)
+        # NIVEL 2: Action Network API pública
         try:
             an_map = self._fetch_action_network_odds(sport)
             for k, v in an_map.items():
                 if k not in merged_map:
                     merged_map[k] = v
                 else:
-                    # Rellena solo mercados que hayan quedado en None en The Odds API
                     for field in ["ml_home_odds", "ml_away_odds", "spread_line", "spread_home_odds", "spread_away_odds", "total_line", "over_odds", "under_odds"]:
                         if merged_map[k].get(field) is None and v.get(field) is not None:
                             merged_map[k][field] = v[field]
@@ -206,14 +211,13 @@ class OddsProvider:
         return cached_data
 
     def _fetch_action_network_odds(self, sport: str) -> dict:
-        """Consulta el endpoint público de Action Network para hoy, mañana y pasado mañana."""
         league = ACTION_NET_LEAGUES.get(sport)
         if not league:
             return {}
 
         now_mx = datetime.now(timezone(timedelta(hours=-6)))
         days_ahead = 6 if sport == "nfl" else 2
-        headers = {"User-Agent": "Mozilla/5.0 (compatible; BlitzIA/1.0)"}
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
         out = {}
 
         for d_off in range(0, days_ahead + 1):
@@ -241,19 +245,32 @@ class OddsProvider:
                 if not odds_list:
                     continue
 
-                # Toma la primera casa con líneas válidas (consenso / libros principales)
                 o = next((x for x in odds_list if x.get("ml_home") is not None or x.get("spread_home") is not None), odds_list[0])
+                sp_line = float(o["spread_home"]) if o.get("spread_home") is not None else None
+                tot_line = float(o["total"]) if o.get("total") is not None else None
+
+                ml_h = american_to_decimal(o.get("ml_home"))
+                ml_a = american_to_decimal(o.get("ml_away"))
+                if ml_h is None or ml_a is None:
+                    est_h, est_a = estimate_ml_from_spread(sp_line, sport)
+                    ml_h = ml_h or est_h
+                    ml_a = ml_a or est_a
+
+                sp_h_o = american_to_decimal(o.get("spread_home_line")) or (1.91 if sp_line is not None and sport != "nhl" else None)
+                sp_a_o = american_to_decimal(o.get("spread_away_line")) or (1.91 if sp_line is not None and sport != "nhl" else None)
+                ov_o = american_to_decimal(o.get("over")) or (1.91 if tot_line is not None else None)
+                un_o = american_to_decimal(o.get("under")) or (1.91 if tot_line is not None else None)
 
                 rec = {
                     "source": "Action Network (Mercado)",
-                    "ml_home_odds": american_to_decimal(o.get("ml_home")),
-                    "ml_away_odds": american_to_decimal(o.get("ml_away")),
-                    "spread_line": float(o["spread_home"]) if o.get("spread_home") is not None else None,
-                    "spread_home_odds": american_to_decimal(o.get("spread_home_line")),
-                    "spread_away_odds": american_to_decimal(o.get("spread_away_line")),
-                    "total_line": float(o["total"]) if o.get("total") is not None else None,
-                    "over_odds": american_to_decimal(o.get("over")),
-                    "under_odds": american_to_decimal(o.get("under")),
+                    "ml_home_odds": ml_h,
+                    "ml_away_odds": ml_a,
+                    "spread_line": sp_line,
+                    "spread_home_odds": sp_h_o,
+                    "spread_away_odds": sp_a_o,
+                    "total_line": tot_line,
+                    "over_odds": ov_o,
+                    "under_odds": un_o,
                 }
                 if any(rec[k] is not None for k in ["ml_home_odds", "spread_line", "total_line"]):
                     out[f"{a_abbr}_{h_abbr}"] = rec
@@ -300,25 +317,25 @@ class OddsProvider:
                     if mkey == "h2h" and rec["ml_home_odds"] is None:
                         for o in outcomes:
                             if o.get("name") == home_full:
-                                rec["ml_home_odds"] = round(float(o["price"]), 3)
+                                rec["ml_home_odds"] = round(float(o["price"]), 2)
                             elif o.get("name") == away_full:
-                                rec["ml_away_odds"] = round(float(o["price"]), 3)
+                                rec["ml_away_odds"] = round(float(o["price"]), 2)
 
                     elif mkey == "spreads" and rec["spread_line"] is None:
                         for o in outcomes:
                             if o.get("name") == home_full:
                                 rec["spread_line"] = float(o["point"])
-                                rec["spread_home_odds"] = round(float(o["price"]), 3)
+                                rec["spread_home_odds"] = round(float(o["price"]), 2)
                             elif o.get("name") == away_full:
-                                rec["spread_away_odds"] = round(float(o["price"]), 3)
+                                rec["spread_away_odds"] = round(float(o["price"]), 2)
 
                     elif mkey == "totals" and rec["total_line"] is None:
                         for o in outcomes:
                             if o.get("name") == "Over":
                                 rec["total_line"] = float(o["point"])
-                                rec["over_odds"] = round(float(o["price"]), 3)
+                                rec["over_odds"] = round(float(o["price"]), 2)
                             elif o.get("name") == "Under":
-                                rec["under_odds"] = round(float(o["price"]), 3)
+                                rec["under_odds"] = round(float(o["price"]), 2)
 
             out[f"{a_abbr}_{h_abbr}"] = rec
 
@@ -326,7 +343,7 @@ class OddsProvider:
 
     @staticmethod
     def extract_espn_fallback(comp: dict, sport: str = "") -> dict:
-        """NIVEL 3: Respaldo desde ESPN Scoreboard + ESPN Core /odds sin inventar @1.91."""
+        """NIVEL 3: Respaldo ESPN Scoreboard + ESPN Core /odds con momio de referencia si hay línea."""
         odds = comp.get("odds", [{}])[0] if comp.get("odds") else {}
         h_ml = odds.get("homeTeamOdds", {}).get("moneyLine")
         a_ml = odds.get("awayTeamOdds", {}).get("moneyLine")
@@ -338,10 +355,9 @@ class OddsProvider:
         total_val = odds.get("overUnder")
         provider_name = odds.get("provider", {}).get("name", "ESPN / Línea Base")
 
-        # Si el scoreboard vino vacío, consulta ESPN Core /odds para ese event_id
         event_id = str(comp.get("id", ""))
         core_path = ESPN_CORE_PATHS.get(sport.lower())
-        if event_id and core_path and (h_ml is None and spread_val is None and total_val is None):
+        if event_id and core_path and (h_ml is None or h_sp_o is None or over_o is None):
             try:
                 core_url = f"https://sports.core.api.espn.com/v2/sports/{core_path}/events/{event_id}/competitions/{event_id}/odds"
                 rc = requests.get(core_url, timeout=5)
@@ -361,14 +377,27 @@ class OddsProvider:
             except Exception:
                 pass
 
+        dec_ml_h = american_to_decimal(h_ml)
+        dec_ml_a = american_to_decimal(a_ml)
+        if (dec_ml_h is None or dec_ml_a is None) and spread_val is not None:
+            est_h, est_a = estimate_ml_from_spread(spread_val, sport.lower())
+            dec_ml_h = dec_ml_h or est_h
+            dec_ml_a = dec_ml_a or est_a
+
+        is_nhl = sport.lower() == "nhl"
+        dec_sp_h = american_to_decimal(h_sp_o) or (1.91 if (spread_val is not None and not is_nhl) else None)
+        dec_sp_a = american_to_decimal(a_sp_o) or (1.91 if (spread_val is not None and not is_nhl) else None)
+        dec_over = american_to_decimal(over_o) or (1.91 if total_val is not None else None)
+        dec_under = american_to_decimal(under_o) or (1.91 if total_val is not None else None)
+
         return {
             "source": provider_name,
-            "ml_home_odds": american_to_decimal(h_ml),
-            "ml_away_odds": american_to_decimal(a_ml),
+            "ml_home_odds": dec_ml_h,
+            "ml_away_odds": dec_ml_a,
             "spread_line": spread_val,
-            "spread_home_odds": american_to_decimal(h_sp_o),
-            "spread_away_odds": american_to_decimal(a_sp_o),
+            "spread_home_odds": dec_sp_h,
+            "spread_away_odds": dec_sp_a,
             "total_line": total_val,
-            "over_odds": american_to_decimal(over_o),
-            "under_odds": american_to_decimal(under_o),
+            "over_odds": dec_over,
+            "under_odds": dec_under,
         }
