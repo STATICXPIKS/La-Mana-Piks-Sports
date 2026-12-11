@@ -492,10 +492,8 @@ class FrostEngine:
 
         high_conf_pool = [l for l in legs_all if l["prob"] >= 63.0]
 
-        # Parlay Confiable: 3 piernas prob >= 63% (o las 3 más seguras disponibles)
         top3 = high_conf_pool[:3] if len(high_conf_pool) >= 3 else legs_all[: min(3, len(legs_all))]
 
-        # Parlay Arriesgado: 5, 6 o máximo 7 piernas estrictamente con prob >= 63%
         if len(high_conf_pool) >= 5:
             risky_legs = high_conf_pool[: min(7, len(high_conf_pool))]
         else:
@@ -559,28 +557,32 @@ class FrostEngine:
                 else:
                     continue
             else:
-                espn_fb = OddsProvider.extract_espn_fallback(comp, "nhl")
-                api_q = odds_api_map.get(f"{a_abbr}_{h_abbr}", {})
+                if locked and "Reconstruido" not in locked.get("simulation", {}).get("odds_source", ""):
+                    sim = locked["simulation"]
+                    best_pick = locked["best_pick"]
+                else:
+                    espn_fb = OddsProvider.extract_espn_fallback(comp, "nhl")
+                    api_q = odds_api_map.get(f"{a_abbr}_{h_abbr}", {})
 
-                mkt_pl = api_q.get("spread_line") if api_q.get("spread_line") is not None else espn_fb["spread_line"]
-                mkt_tot = api_q.get("total_line") if api_q.get("total_line") is not None else espn_fb["total_line"]
+                    mkt_pl = api_q.get("spread_line") if api_q.get("spread_line") is not None else espn_fb["spread_line"]
+                    mkt_tot = api_q.get("total_line") if api_q.get("total_line") is not None else espn_fb["total_line"]
 
-                sim = self.simulate_matchup(a_abbr, h_abbr, market_puckline=mkt_pl, market_total=mkt_tot, seed_id=gid)
-                if not sim:
-                    continue
+                    sim = self.simulate_matchup(a_abbr, h_abbr, market_puckline=mkt_pl, market_total=mkt_tot, seed_id=gid)
+                    if not sim:
+                        continue
 
-                sim.update({
-                    "odds_source": api_q.get("source") or espn_fb["source"],
-                    "ml_home_odds": api_q.get("ml_home_odds") or espn_fb["ml_home_odds"],
-                    "ml_away_odds": api_q.get("ml_away_odds") or espn_fb["ml_away_odds"],
-                    "spread_home_odds": api_q.get("spread_home_odds") or espn_fb["spread_home_odds"],
-                    "spread_away_odds": api_q.get("spread_away_odds") or espn_fb["spread_away_odds"],
-                    "over_odds": api_q.get("over_odds") or espn_fb["over_odds"],
-                    "under_odds": api_q.get("under_odds") or espn_fb["under_odds"],
-                })
-                best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
-                self.vault.save_game("nhl", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
-                vault_dirty = True
+                    sim.update({
+                        "odds_source": api_q.get("source") or espn_fb["source"],
+                        "ml_home_odds": api_q.get("ml_home_odds") or espn_fb["ml_home_odds"],
+                        "ml_away_odds": api_q.get("ml_away_odds") or espn_fb["ml_away_odds"],
+                        "spread_home_odds": api_q.get("spread_home_odds") or espn_fb["spread_home_odds"],
+                        "spread_away_odds": api_q.get("spread_away_odds") or espn_fb["spread_away_odds"],
+                        "over_odds": api_q.get("over_odds") or espn_fb["over_odds"],
+                        "under_odds": api_q.get("under_odds") or espn_fb["under_odds"],
+                    })
+                    best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
+                    self.vault.save_game("nhl", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
+                    vault_dirty = True
 
             audit_status = self._eval_outcome(best_pick, st_type, h_score, a_score, sim, h_abbr)
             out.append({
