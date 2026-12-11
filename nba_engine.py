@@ -195,7 +195,6 @@ class DunkEngine:
                     losses += 1
 
             gp = max(wins + losses, 1)
-            # Ponderación 60% últimos 10 juegos (forma actual) + 40% temporada completa
             pf_season = pf / gp
             pa_season = pa / gp
             pf_l10 = float(np.mean(recent_pf[-10:])) if recent_pf else pf_season
@@ -320,7 +319,7 @@ class DunkEngine:
             base_pts = 2.4 if pos in ["PG", "G", "SF", "PF", "C"] and exp >= 3 else 1.5
 
         base_pts = float(np.clip(base_pts, 0.9, 5.2))
-        if any(k in status_low for k in ["out", "injured"]):
+        if "out" in status_low:
             mult = 1.0
         elif "doubtful" in status_low:
             mult = 0.72
@@ -331,7 +330,9 @@ class DunkEngine:
     def _parse_nba_injury(self, item: dict) -> dict | None:
         status = str(item.get("status", "Day-To-Day"))
         status_low = status.lower()
-        if not any(k in status_low for k in ["out", "doubtful", "questionable", "day-to-day", "injured"]):
+        if any(k in status_low for k in ["injured reserve", "ir"]):
+            return None
+        if not any(k in status_low for k in ["out", "doubtful", "questionable", "day-to-day"]):
             return None
         athlete = item.get("athlete", {})
         pos = athlete.get("position", {}).get("abbreviation", "") if isinstance(athlete.get("position"), dict) else ""
@@ -448,7 +449,6 @@ class DunkEngine:
 
         h_inj_list = self.injuries.get(home_team, [])
         a_inj_list = self.injuries.get(away_team, [])
-        # Factor 0.45 porque el 60% de los promedios ya son últimos 10 juegos y 32% está anclado al mercado
         h_inj_pts = min(4.0, sum(x["impact_pts"] for x in h_inj_list[:5]) * 0.45)
         a_inj_pts = min(4.0, sum(x["impact_pts"] for x in a_inj_list[:5]) * 0.45)
 
@@ -635,10 +635,8 @@ class DunkEngine:
 
         high_conf_pool = [l for l in legs_all if l["prob"] >= 63.0]
 
-        # Parlay Confiable: 3 piernas prob >= 63% (o las 3 más seguras disponibles)
         top3 = high_conf_pool[:3] if len(high_conf_pool) >= 3 else legs_all[: min(3, len(legs_all))]
 
-        # Parlay Arriesgado: 5, 6 o máximo 7 piernas estrictamente con prob >= 63%
         if len(high_conf_pool) >= 5:
             risky_legs = high_conf_pool[: min(7, len(high_conf_pool))]
         else:
@@ -710,35 +708,39 @@ class DunkEngine:
                     self.vault.save_game("nba", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
                     vault_dirty = True
             else:
-                espn_fb = OddsProvider.extract_espn_fallback(comp, "nba")
-                api_q = odds_api_map.get(f"{a_abbr}_{h_abbr}", {})
+                if locked and "Reconstruido" not in locked.get("simulation", {}).get("odds_source", ""):
+                    sim = locked["simulation"]
+                    best_pick = locked["best_pick"]
+                else:
+                    espn_fb = OddsProvider.extract_espn_fallback(comp, "nba")
+                    api_q = odds_api_map.get(f"{a_abbr}_{h_abbr}", {})
 
-                mkt_sp = api_q.get("spread_line") if api_q.get("spread_line") is not None else espn_fb["spread_line"]
-                mkt_tot = api_q.get("total_line") if api_q.get("total_line") is not None else espn_fb["total_line"]
+                    mkt_sp = api_q.get("spread_line") if api_q.get("spread_line") is not None else espn_fb["spread_line"]
+                    mkt_tot = api_q.get("total_line") if api_q.get("total_line") is not None else espn_fb["total_line"]
 
-                sim = self.simulate_matchup(
-                    a_abbr, h_abbr,
-                    market_spread=mkt_sp,
-                    market_total=mkt_tot,
-                    is_nba_cup=is_cup,
-                    seed_id=gid,
-                    game_date_str=g_date,
-                )
-                if not sim:
-                    continue
+                    sim = self.simulate_matchup(
+                        a_abbr, h_abbr,
+                        market_spread=mkt_sp,
+                        market_total=mkt_tot,
+                        is_nba_cup=is_cup,
+                        seed_id=gid,
+                        game_date_str=g_date,
+                    )
+                    if not sim:
+                        continue
 
-                sim.update({
-                    "odds_source": api_q.get("source") or espn_fb["source"],
-                    "ml_home_odds": api_q.get("ml_home_odds") or espn_fb["ml_home_odds"],
-                    "ml_away_odds": api_q.get("ml_away_odds") or espn_fb["ml_away_odds"],
-                    "spread_home_odds": api_q.get("spread_home_odds") or espn_fb["spread_home_odds"],
-                    "spread_away_odds": api_q.get("spread_away_odds") or espn_fb["spread_away_odds"],
-                    "over_odds": api_q.get("over_odds") or espn_fb["over_odds"],
-                    "under_odds": api_q.get("under_odds") or espn_fb["under_odds"],
-                })
-                best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
-                self.vault.save_game("nba", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
-                vault_dirty = True
+                    sim.update({
+                        "odds_source": api_q.get("source") or espn_fb["source"],
+                        "ml_home_odds": api_q.get("ml_home_odds") or espn_fb["ml_home_odds"],
+                        "ml_away_odds": api_q.get("ml_away_odds") or espn_fb["ml_away_odds"],
+                        "spread_home_odds": api_q.get("spread_home_odds") or espn_fb["spread_home_odds"],
+                        "spread_away_odds": api_q.get("spread_away_odds") or espn_fb["spread_away_odds"],
+                        "over_odds": api_q.get("over_odds") or espn_fb["over_odds"],
+                        "under_odds": api_q.get("under_odds") or espn_fb["under_odds"],
+                    })
+                    best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
+                    self.vault.save_game("nba", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
+                    vault_dirty = True
 
             audit_status = self._eval_outcome(best_pick, st_type, h_score, a_score, sim, h_abbr)
             out.append({
