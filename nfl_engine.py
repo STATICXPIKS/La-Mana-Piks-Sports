@@ -308,7 +308,6 @@ class BlitzEngine:
         except Exception as e:
             print(f"[WARN] ESPN NFL Injuries Global: {e}")
 
-        # Respaldo directo por roster de equipo si ESPN global no devolvió bajas
         espn_slug = {"WAS": "wsh", "LAR": "lar"}
         for abbr in NFL_TEAMS:
             if inj_map[abbr]:
@@ -532,7 +531,6 @@ class BlitzEngine:
              "odds": sim.get("spread_away_odds"), "edge": calc_ev(sim["prob_away_cover"], sim.get("spread_away_odds"), 52.38)},
         ]
 
-        # Solo incluye Over/Under si hay desviación real >= 3.5 pts respecto a la línea
         if abs(sim["proj_total"] - sim["market_total"]) >= 3.5:
             cands.extend([
                 {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Pts", "prob": sim["prob_over"],
@@ -583,12 +581,12 @@ class BlitzEngine:
                 "final_score": f"{g['home_score']}-{g['away_score']}" if g["status"] == "post" else "",
             })
 
-        high_conf_pool = [l for l in legs_all if l["prob"] >= 60.0]
+        high_conf_pool = [l for l in legs_all if l["prob"] >= 63.0]
 
-        # Parlay Confiable: 3 piernas prob >= 60% (o las 3 más seguras disponibles)
+        # Parlay Confiable: 3 piernas prob >= 63% (o las 3 más seguras disponibles)
         top3 = high_conf_pool[:3] if len(high_conf_pool) >= 3 else legs_all[: min(3, len(legs_all))]
 
-        # Parlay Arriesgado: 5, 6 o máximo 7 piernas estrictamente con prob >= 60%
+        # Parlay Arriesgado: 5, 6 o máximo 7 piernas estrictamente con prob >= 63%
         if len(high_conf_pool) >= 5:
             risky_legs = high_conf_pool[: min(7, len(high_conf_pool))]
         else:
@@ -727,7 +725,6 @@ class BlitzEngine:
             curr_week = int(r_curr.json().get("week", {}).get("number", 13))
             curr_games = self._fetch_espn_week(curr_week)
 
-            # Solo muestra y congela la semana en curso (no anticipa curr_week + 1 sin momios ni bajas reales)
             self.upcoming_predictions = [g for g in curr_games if g["status"] != "post"] or curr_games
             self.upcoming_parlays = self._build_week_parlays(self.upcoming_predictions, curr_week)
 
