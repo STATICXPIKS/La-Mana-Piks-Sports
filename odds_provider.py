@@ -13,6 +13,23 @@ SPORT_KEYS = {
     "nfl": "americanfootball_nfl",
 }
 
+ESPN_CORE_PATHS = {
+    "nba": "basketball/leagues/nba",
+    "nhl": "hockey/leagues/nhl",
+    "nfl": "football/leagues/nfl",
+}
+
+ACTION_NET_LEAGUES = {
+    "nba": "nba",
+    "nhl": "nhl",
+    "nfl": "nfl",
+}
+
+ABBR_NORMALIZE = {
+    "LA": "LAK", "NJ": "NJD", "SJ": "SJS", "TB": "TBL", "UTAH": "UTA", "ARI": "UTA",
+    "WSH": "WAS", "JAC": "JAX",
+}
+
 TEAM_NAME_TO_ABBR = {
     # NBA
     "Atlanta Hawks": "ATL", "Boston Celtics": "BOS", "Brooklyn Nets": "BKN",
@@ -54,6 +71,17 @@ TEAM_NAME_TO_ABBR = {
 }
 
 
+def _norm_code(abbr: str, sport: str = "") -> str:
+    code = str(abbr or "").strip().upper()
+    if sport == "nhl" and code == "WAS":
+        return "WSH"
+    if sport == "nfl" and code == "LA":
+        return "LAR"
+    if sport == "nba" and code == "WSH":
+        return "WAS"
+    return ABBR_NORMALIZE.get(code, code)
+
+
 def american_to_decimal(odds_val) -> float | None:
     if odds_val is None:
         return None
@@ -90,12 +118,14 @@ class OddsProvider:
 
     def _is_active_window_cdmx(self) -> bool:
         now_mx = datetime.now(timezone(timedelta(hours=-6)))
-        return 10 <= now_mx.hour <= 21  # 10:00 AM a 9:59 PM CDMX
+        return 8 <= now_mx.hour <= 22  # 8:00 AM a 10:59 PM CDMX
 
     def get_sport_odds_map(self, sport: str, has_upcoming_games: bool = True) -> dict:
         """
-        Devuelve diccionario indexado por 'AWAY_HOME' con líneas y momios decimales.
-        Usa caché de 60 min -> The Odds API -> Respaldo vacío (para que cada motor use ESPN).
+        Cascada de momios reales:
+        1) Caché local (< 60 min)
+        2) The Odds API (regions us,us2,eu)
+        3) Action Network API pública (respaldo gratuito)
         """
         sport = sport.lower()
         sport_key = SPORT_KEYS.get(sport)
@@ -106,7 +136,6 @@ class OddsProvider:
         now_mx = datetime.now(timezone(timedelta(hours=-6)))
         curr_month = now_mx.strftime("%Y-%m")
 
-        # Reactivar automáticamente si ya cambió de mes
         if self.cache.get("paused_month") and self.cache["paused_month"] != curr_month:
             self.cache["paused_month"] = None
             self.cache["credits_remaining"] = 500
@@ -115,63 +144,129 @@ class OddsProvider:
         cached_data = sport_entry.get("data", {})
         last_fetch = sport_entry.get("fetched_at", 0)
 
-        # NIVEL 1: Caché vigente (< 60 minutos) -> 0 créditos
         if cached_data and (now_ts - last_fetch) < CACHE_TTL_SECONDS:
             return cached_data
 
-        # Si no hay juegos hoy/mañana o estamos fuera de ventana horaria, reutiliza caché sin gastar
-        if not has_upcoming_games or not self._is_active_window_cdmx():
+        if not has_upcoming_games:
             return cached_data
 
+        merged_map = {}
+
+        # NIVEL 1: The Odds API (regiones ampliadas us,us2,eu)
         api_key = os.environ.get("ODDS_API_KEY", "").strip()
-        if not api_key or self.cache.get("paused_month") == curr_month:
-            return cached_data
+        if api_key and self.cache.get("paused_month") != curr_month and self._is_active_window_cdmx():
+            try:
+                url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds/"
+                params = {
+                    "apiKey": api_key,
+                    "regions": "us,us2,eu",
+                    "markets": "h2h,spreads,totals",
+                    "oddsFormat": "decimal",
+                    "bookmakers": "betrivers,unibet,pinnacle,draftkings,fanduel,betmgm,bovada,betonlineag,hardrockbet",
+                }
+                resp = requests.get(url, params=params, timeout=10)
 
-        # NIVEL 2: Consulta controlada a The Odds API
+                rem = resp.headers.get("x-requests-remaining")
+                if rem is not None:
+                    rem_int = int(float(rem))
+                    self.cache["credits_remaining"] = rem_int
+                    if rem_int <= 20:
+                        self.cache["paused_month"] = curr_month
+                        print(f"[ODDS-API] Créditos bajos ({rem_int}). Pausando hasta próximo mes; usando Action Network + ESPN.")
+
+                if resp.status_code == 200:
+                    merged_map = self._parse_odds_response(resp.json(), sport)
+                else:
+                    print(f"[WARN] The Odds API status {resp.status_code}; activando Action Network.")
+            except Exception as e:
+                print(f"[WARN] Error conectando The Odds API ({sport}): {e}")
+
+        # NIVEL 2: Action Network API pública (completa partidos faltantes o sin créditos)
         try:
-            url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds/"
-            params = {
-                "apiKey": api_key,
-                "regions": "us,eu",
-                "markets": "h2h,spreads,totals",
-                "oddsFormat": "decimal",
-                "bookmakers": "betrivers,unibet,pinnacle,draftkings,fanduel",
-            }
-            resp = requests.get(url, params=params, timeout=10)
+            an_map = self._fetch_action_network_odds(sport)
+            for k, v in an_map.items():
+                if k not in merged_map:
+                    merged_map[k] = v
+                else:
+                    # Rellena solo mercados que hayan quedado en None en The Odds API
+                    for field in ["ml_home_odds", "ml_away_odds", "spread_line", "spread_home_odds", "spread_away_odds", "total_line", "over_odds", "under_odds"]:
+                        if merged_map[k].get(field) is None and v.get(field) is not None:
+                            merged_map[k][field] = v[field]
+        except Exception as e:
+            print(f"[WARN] Error Action Network ({sport}): {e}")
 
-            rem = resp.headers.get("x-requests-remaining")
-            if rem is not None:
-                rem_int = int(float(rem))
-                self.cache["credits_remaining"] = rem_int
-                if rem_int <= 20:
-                    self.cache["paused_month"] = curr_month
-                    print(f"[ODDS-API] Créditos bajos ({rem_int}). Pausando hasta próximo mes; usando respaldo ESPN.")
-
-            if resp.status_code != 200:
-                print(f"[WARN] The Odds API status {resp.status_code}; usando respaldo.")
-                self._save_cache()
-                return cached_data
-
-            parsed_map = self._parse_odds_response(resp.json())
+        if merged_map:
             self.cache.setdefault("sports", {})[sport] = {
                 "fetched_at": now_ts,
-                "data": parsed_map,
+                "data": merged_map,
             }
             self._save_cache()
-            return parsed_map
+            return merged_map
 
-        except Exception as e:
-            print(f"[WARN] Error conectando The Odds API ({sport}): {e}")
-            return cached_data
+        return cached_data
 
-    def _parse_odds_response(self, events: list) -> dict:
-        # Prioridad de casas: Kambi (betrivers/unibet) y Pinnacle primero
-        priority = ["betrivers", "unibet", "pinnacle", "draftkings", "fanduel"]
+    def _fetch_action_network_odds(self, sport: str) -> dict:
+        """Consulta el endpoint público de Action Network para hoy, mañana y pasado mañana."""
+        league = ACTION_NET_LEAGUES.get(sport)
+        if not league:
+            return {}
+
+        now_mx = datetime.now(timezone(timedelta(hours=-6)))
+        days_ahead = 6 if sport == "nfl" else 2
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; BlitzIA/1.0)"}
+        out = {}
+
+        for d_off in range(0, days_ahead + 1):
+            d_str = (now_mx + timedelta(days=d_off)).strftime("%Y%m%d")
+            url = f"https://api.actionnetwork.com/web/v1/scoreboard/{league}?date={d_str}"
+            r = requests.get(url, headers=headers, timeout=8)
+            if r.status_code != 200:
+                continue
+
+            for g in r.json().get("games", []):
+                teams = g.get("teams", [])
+                home_id = g.get("home_team_id")
+                away_id = g.get("away_team_id")
+                h_obj = next((t for t in teams if t.get("id") == home_id), None)
+                a_obj = next((t for t in teams if t.get("id") == away_id), None)
+                if not h_obj or not a_obj:
+                    continue
+
+                h_abbr = _norm_code(h_obj.get("abbr", ""), sport)
+                a_abbr = _norm_code(a_obj.get("abbr", ""), sport)
+                if not h_abbr or not a_abbr:
+                    continue
+
+                odds_list = g.get("odds", [])
+                if not odds_list:
+                    continue
+
+                # Toma la primera casa con líneas válidas (consenso / libros principales)
+                o = next((x for x in odds_list if x.get("ml_home") is not None or x.get("spread_home") is not None), odds_list[0])
+
+                rec = {
+                    "source": "Action Network (Mercado)",
+                    "ml_home_odds": american_to_decimal(o.get("ml_home")),
+                    "ml_away_odds": american_to_decimal(o.get("ml_away")),
+                    "spread_line": float(o["spread_home"]) if o.get("spread_home") is not None else None,
+                    "spread_home_odds": american_to_decimal(o.get("spread_home_line")),
+                    "spread_away_odds": american_to_decimal(o.get("spread_away_line")),
+                    "total_line": float(o["total"]) if o.get("total") is not None else None,
+                    "over_odds": american_to_decimal(o.get("over")),
+                    "under_odds": american_to_decimal(o.get("under")),
+                }
+                if any(rec[k] is not None for k in ["ml_home_odds", "spread_line", "total_line"]):
+                    out[f"{a_abbr}_{h_abbr}"] = rec
+
+        return out
+
+    def _parse_odds_response(self, events: list, sport: str = "") -> dict:
+        priority = ["betrivers", "unibet", "pinnacle", "draftkings", "fanduel", "betmgm", "bovada", "betonlineag", "hardrockbet"]
         out = {}
 
         for ev in events:
-            h_abbr = TEAM_NAME_TO_ABBR.get(ev.get("home_team", ""))
-            a_abbr = TEAM_NAME_TO_ABBR.get(ev.get("away_team", ""))
+            h_abbr = _norm_code(TEAM_NAME_TO_ABBR.get(ev.get("home_team", ""), ""), sport)
+            a_abbr = _norm_code(TEAM_NAME_TO_ABBR.get(ev.get("away_team", ""), ""), sport)
             if not h_abbr or not a_abbr:
                 continue
 
@@ -230,22 +325,50 @@ class OddsProvider:
         return out
 
     @staticmethod
-    def extract_espn_fallback(comp: dict) -> dict:
-        """NIVEL 3: Respaldo gratuito automático desde ESPN Scoreboard (0 créditos)."""
+    def extract_espn_fallback(comp: dict, sport: str = "") -> dict:
+        """NIVEL 3: Respaldo desde ESPN Scoreboard + ESPN Core /odds sin inventar @1.91."""
         odds = comp.get("odds", [{}])[0] if comp.get("odds") else {}
         h_ml = odds.get("homeTeamOdds", {}).get("moneyLine")
         a_ml = odds.get("awayTeamOdds", {}).get("moneyLine")
-        h_sp_o = odds.get("homeTeamOdds", {}).get("spreadOdds", -110)
-        a_sp_o = odds.get("awayTeamOdds", {}).get("spreadOdds", -110)
+        h_sp_o = odds.get("homeTeamOdds", {}).get("spreadOdds")
+        a_sp_o = odds.get("awayTeamOdds", {}).get("spreadOdds")
+        over_o = odds.get("overOdds")
+        under_o = odds.get("underOdds")
+        spread_val = odds.get("spread")
+        total_val = odds.get("overUnder")
+        provider_name = odds.get("provider", {}).get("name", "ESPN / Línea Base")
+
+        # Si el scoreboard vino vacío, consulta ESPN Core /odds para ese event_id
+        event_id = str(comp.get("id", ""))
+        core_path = ESPN_CORE_PATHS.get(sport.lower())
+        if event_id and core_path and (h_ml is None and spread_val is None and total_val is None):
+            try:
+                core_url = f"https://sports.core.api.espn.com/v2/sports/{core_path}/events/{event_id}/competitions/{event_id}/odds"
+                rc = requests.get(core_url, timeout=5)
+                if rc.status_code == 200:
+                    items = rc.json().get("items", [])
+                    if items:
+                        c0 = items[0]
+                        provider_name = c0.get("provider", {}).get("name", provider_name)
+                        spread_val = c0.get("spread", spread_val)
+                        total_val = c0.get("overUnder", total_val)
+                        over_o = c0.get("overOdds", over_o)
+                        under_o = c0.get("underOdds", under_o)
+                        h_ml = c0.get("homeTeamOdds", {}).get("moneyLine", h_ml)
+                        a_ml = c0.get("awayTeamOdds", {}).get("moneyLine", a_ml)
+                        h_sp_o = c0.get("homeTeamOdds", {}).get("spreadOdds", h_sp_o)
+                        a_sp_o = c0.get("awayTeamOdds", {}).get("spreadOdds", a_sp_o)
+            except Exception:
+                pass
 
         return {
-            "source": "ESPN Bet (Respaldo)",
+            "source": provider_name,
             "ml_home_odds": american_to_decimal(h_ml),
             "ml_away_odds": american_to_decimal(a_ml),
-            "spread_line": odds.get("spread"),
-            "spread_home_odds": american_to_decimal(h_sp_o) or 1.91,
-            "spread_away_odds": american_to_decimal(a_sp_o) or 1.91,
-            "total_line": odds.get("overUnder"),
-            "over_odds": 1.91,
-            "under_odds": 1.91,
+            "spread_line": spread_val,
+            "spread_home_odds": american_to_decimal(h_sp_o),
+            "spread_away_odds": american_to_decimal(a_sp_o),
+            "total_line": total_val,
+            "over_odds": american_to_decimal(over_o),
+            "under_odds": american_to_decimal(under_o),
         }
