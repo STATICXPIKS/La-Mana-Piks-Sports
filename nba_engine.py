@@ -590,7 +590,6 @@ class DunkEngine:
              "odds": sim.get("ml_away_odds"), "edge": calc_ev(sim["prob_away_win"], sim.get("ml_away_odds"), 100.0 - ml_imp_h)},
         ]
 
-        # Exige >= 54.5% de probabilidad real para evitar underdogs especulativos en ML
         viable = [c for c in cands if c["prob"] >= 54.5 and c["edge"] > 1.5 and (not c["odds"] or c["odds"] >= 1.42)]
         if viable:
             return max(viable, key=lambda x: x["prob"] * 0.65 + x["edge"] * 1.2)
@@ -633,12 +632,16 @@ class DunkEngine:
                 "final_score": f"{g['home_score']}-{g['away_score']}" if g["status"] == "post" else "",
             })
 
-        top3 = legs_all[: min(3, len(legs_all))]
-        strong_pool = [
-            l for i, l in enumerate(legs_all)
-            if l["prob"] >= 55.5 and ordered[i]["best_pick"].get("edge", 0) > 0
-        ]
-        risky_legs = strong_pool[: min(7, len(strong_pool))] if len(strong_pool) >= 5 else legs_all[: min(5, len(legs_all))]
+        high_conf_pool = [l for l in legs_all if l["prob"] >= 60.0]
+
+        # Parlay Confiable: 3 piernas prob >= 60% (o las 3 más seguras disponibles)
+        top3 = high_conf_pool[:3] if len(high_conf_pool) >= 3 else legs_all[: min(3, len(legs_all))]
+
+        # Parlay Arriesgado: 5, 6 o máximo 7 piernas estrictamente con prob >= 60%
+        if len(high_conf_pool) >= 5:
+            risky_legs = high_conf_pool[: min(7, len(high_conf_pool))]
+        else:
+            risky_legs = high_conf_pool if high_conf_pool else legs_all[: min(5, len(legs_all))]
 
         return {
             "confiable": self._summarize_parlay(f"PARLAY DUNK-IA CONFIABLE ({date_label})", top3),
