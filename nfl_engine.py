@@ -259,27 +259,39 @@ class BlitzEngine:
             self.state["calibration_log"] = self.state["calibration_log"][-15:]
             self._save_state()
 
-    def _parse_injury_item(self, item: dict, pos_war: dict) -> dict | None:
+    def _parse_injury_item(self, item: dict, pos_war: dict, starter_qb: str = "") -> dict | None:
         status = str(item.get("status", "Questionable"))
         status_low = status.lower()
-        if not any(k in status_low for k in ["out", "injured", "doubtful", "questionable", "ir", "suspension", "pup"]):
+        # Ignora Injured Reserve (IR) y PUP: ya están absorbidos en las estadísticas recientes y en la línea del casino
+        if any(k in status_low for k in ["injured reserve", "ir", "pup"]):
             return None
+        if not any(k in status_low for k in ["out", "doubtful", "questionable", "suspension"]):
+            return None
+
         athlete = item.get("athlete", {})
         pos = athlete.get("position", {}).get("abbreviation", "UNK") if isinstance(athlete.get("position"), dict) else "UNK"
         name = athlete.get("displayName") or athlete.get("fullName") or "Jugador"
-        base = pos_war.get(pos, 0.35)
-        if any(k in status_low for k in ["out", "injured", "ir", "suspension", "pup"]):
+
+        if pos == "QB":
+            # Solo aplica impacto completo si es el QB titular real; si es QB suplente vale 0.25 pts
+            last_name = name.split()[-1].lower() if name else ""
+            is_starter = bool(starter_qb and last_name and last_name in starter_qb.lower())
+            base = 3.2 if is_starter else 0.25
+        else:
+            base = pos_war.get(pos, 0.30)
+
+        if any(k in status_low for k in ["out", "suspension"]):
             mult = 1.0
         elif "doubtful" in status_low:
-            mult = 0.65
+            mult = 0.60
         else:
-            mult = 0.25
+            mult = 0.20
         impact = round(base * mult, 2)
         return {"player": name, "pos": pos, "status": status, "impact_pts": impact}
 
     def fetch_injuries_and_news(self):
         pos_war = {
-            "QB": 4.2, "WR": 1.1, "LT": 0.9, "OT": 0.85, "RT": 0.8, "G": 0.55, "C": 0.6,
+            "QB": 3.2, "WR": 1.1, "LT": 0.9, "OT": 0.85, "RT": 0.8, "G": 0.55, "C": 0.6,
             "EDGE": 1.0, "DE": 0.9, "DT": 0.7, "CB": 0.9, "S": 0.7, "LB": 0.7, "RB": 0.6, "TE": 0.6
         }
         inj_map = {t: [] for t in NFL_TEAMS}
@@ -293,6 +305,7 @@ class BlitzEngine:
                     t_name = str(block.get("displayName", "") or block.get("team", {}).get("displayName", "")).lower()
                     raw_abbr = name_to_abbr.get(t_name, "")
                 abbr = norm_abbr(raw_abbr)
+                starter_qb = self.team_stats.get(abbr, {}).get("qb_name", "")
 
                 for item in block.get("injuries", []):
                     athlete = item.get("athlete", {})
@@ -302,12 +315,14 @@ class BlitzEngine:
                         item_abbr = norm_abbr(a_team.get("abbreviation", ""))
                     if item_abbr not in inj_map:
                         continue
-                    parsed = self._parse_injury_item(item, pos_war)
+                    s_qb = self.team_stats.get(item_abbr, {}).get("qb_name", starter_qb)
+                    parsed = self._parse_injury_item(item, pos_war, s_qb)
                     if parsed:
                         inj_map[item_abbr].append(parsed)
         except Exception as e:
             print(f"[WARN] ESPN NFL Injuries Global: {e}")
 
+        # Respaldo directo por roster de equipo si ESPN global no devolvió bajas
         espn_slug = {"WAS": "wsh", "LAR": "lar"}
         for abbr in NFL_TEAMS:
             if inj_map[abbr]:
@@ -315,6 +330,7 @@ class BlitzEngine:
                 continue
             try:
                 slug = espn_slug.get(abbr, abbr.lower())
+                s_qb = self.team_stats.get(abbr, {}).get("qb_name", "")
                 r_tm = requests.get(f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams/{slug}/roster", timeout=6)
                 for grp in r_tm.json().get("athletes", []):
                     items = grp.get("items", []) if isinstance(grp, dict) else [grp]
@@ -322,7 +338,7 @@ class BlitzEngine:
                         for inj in ath.get("injuries", []):
                             inj_copy = dict(inj)
                             inj_copy["athlete"] = ath
-                            parsed = self._parse_injury_item(inj_copy, pos_war)
+                            parsed = self._parse_injury_item(inj_copy, pos_war, s_qb)
                             if parsed:
                                 inj_map[abbr].append(parsed)
                 inj_map[abbr].sort(key=lambda x: x["impact_pts"], reverse=True)
@@ -398,8 +414,8 @@ class BlitzEngine:
 
         h_inj_list = self.injuries.get(home_team, [])
         a_inj_list = self.injuries.get(away_team, [])
-        h_inj_pts = min(7.5, sum(x["impact_pts"] for x in h_inj_list[:6]))
-        a_inj_pts = min(7.5, sum(x["impact_pts"] for x in a_inj_list[:6]))
+        h_inj_pts = min(4.5, sum(x["impact_pts"] for x in h_inj_list[:5]) * 0.55)
+        a_inj_pts = min(4.5, sum(x["impact_pts"] for x in a_inj_list[:5]) * 0.55)
 
         epa_margin = ((hs["off_epa"] - as_["def_epa"]) - (as_["off_epa"] - hs["def_epa"])) * 24.0
         elo_margin = (hs["elo"] - as_["elo"]) / 25.0
@@ -531,6 +547,7 @@ class BlitzEngine:
              "odds": sim.get("spread_away_odds"), "edge": calc_ev(sim["prob_away_cover"], sim.get("spread_away_odds"), 52.38)},
         ]
 
+        # Solo incluye Over/Under si hay desviación real >= 3.5 pts respecto a la línea
         if abs(sim["proj_total"] - sim["market_total"]) >= 3.5:
             cands.extend([
                 {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Pts", "prob": sim["prob_over"],
@@ -725,6 +742,7 @@ class BlitzEngine:
             curr_week = int(r_curr.json().get("week", {}).get("number", 13))
             curr_games = self._fetch_espn_week(curr_week)
 
+            # Solo muestra y congela la semana en curso (no anticipa curr_week + 1 sin momios ni bajas reales)
             self.upcoming_predictions = [g for g in curr_games if g["status"] != "post"] or curr_games
             self.upcoming_parlays = self._build_week_parlays(self.upcoming_predictions, curr_week)
 
