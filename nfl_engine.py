@@ -262,7 +262,6 @@ class BlitzEngine:
     def _parse_injury_item(self, item: dict, pos_war: dict, starter_qb: str = "") -> dict | None:
         status = str(item.get("status", "Questionable"))
         status_low = status.lower()
-        # Ignora Injured Reserve (IR) y PUP: ya están absorbidos en las estadísticas recientes y en la línea del casino
         if any(k in status_low for k in ["injured reserve", "ir", "pup"]):
             return None
         if not any(k in status_low for k in ["out", "doubtful", "questionable", "suspension"]):
@@ -273,7 +272,6 @@ class BlitzEngine:
         name = athlete.get("displayName") or athlete.get("fullName") or "Jugador"
 
         if pos == "QB":
-            # Solo aplica impacto completo si es el QB titular real; si es QB suplente vale 0.25 pts
             last_name = name.split()[-1].lower() if name else ""
             is_starter = bool(starter_qb and last_name and last_name in starter_qb.lower())
             base = 3.2 if is_starter else 0.25
@@ -322,7 +320,6 @@ class BlitzEngine:
         except Exception as e:
             print(f"[WARN] ESPN NFL Injuries Global: {e}")
 
-        # Respaldo directo por roster de equipo si ESPN global no devolvió bajas
         espn_slug = {"WAS": "wsh", "LAR": "lar"}
         for abbr in NFL_TEAMS:
             if inj_map[abbr]:
@@ -547,7 +544,6 @@ class BlitzEngine:
              "odds": sim.get("spread_away_odds"), "edge": calc_ev(sim["prob_away_cover"], sim.get("spread_away_odds"), 52.38)},
         ]
 
-        # Solo incluye Over/Under si hay desviación real >= 3.5 pts respecto a la línea
         if abs(sim["proj_total"] - sim["market_total"]) >= 3.5:
             cands.extend([
                 {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Pts", "prob": sim["prob_over"],
@@ -600,10 +596,8 @@ class BlitzEngine:
 
         high_conf_pool = [l for l in legs_all if l["prob"] >= 63.0]
 
-        # Parlay Confiable: 3 piernas prob >= 63% (o las 3 más seguras disponibles)
         top3 = high_conf_pool[:3] if len(high_conf_pool) >= 3 else legs_all[: min(3, len(legs_all))]
 
-        # Parlay Arriesgado: 5, 6 o máximo 7 piernas estrictamente con prob >= 63%
         if len(high_conf_pool) >= 5:
             risky_legs = high_conf_pool[: min(7, len(high_conf_pool))]
         else:
@@ -682,36 +676,40 @@ class BlitzEngine:
                     self.vault.save_game("nfl", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
                     vault_dirty = True
             else:
-                espn_fb = OddsProvider.extract_espn_fallback(comp, "nfl")
-                api_q = odds_api_map.get(f"{a_abbr}_{h_abbr}", {})
+                if locked and "Reconstruido" not in locked.get("simulation", {}).get("odds_source", ""):
+                    sim = locked["simulation"]
+                    best_pick = locked["best_pick"]
+                else:
+                    espn_fb = OddsProvider.extract_espn_fallback(comp, "nfl")
+                    api_q = odds_api_map.get(f"{a_abbr}_{h_abbr}", {})
 
-                mkt_spread = api_q.get("spread_line") if api_q.get("spread_line") is not None else espn_fb["spread_line"]
-                mkt_total = api_q.get("total_line") if api_q.get("total_line") is not None else espn_fb["total_line"]
-                live_w = ev.get("weather") or comp.get("weather")
+                    mkt_spread = api_q.get("spread_line") if api_q.get("spread_line") is not None else espn_fb["spread_line"]
+                    mkt_total = api_q.get("total_line") if api_q.get("total_line") is not None else espn_fb["total_line"]
+                    live_w = ev.get("weather") or comp.get("weather")
 
-                sim = self.simulate_matchup(
-                    a_abbr,
-                    h_abbr,
-                    market_spread=mkt_spread,
-                    market_total=mkt_total,
-                    seed_id=gid,
-                    live_weather=live_w,
-                )
-                if not sim:
-                    continue
+                    sim = self.simulate_matchup(
+                        a_abbr,
+                        h_abbr,
+                        market_spread=mkt_spread,
+                        market_total=mkt_total,
+                        seed_id=gid,
+                        live_weather=live_w,
+                    )
+                    if not sim:
+                        continue
 
-                sim.update({
-                    "odds_source": api_q.get("source") or espn_fb["source"],
-                    "ml_home_odds": api_q.get("ml_home_odds") or espn_fb["ml_home_odds"],
-                    "ml_away_odds": api_q.get("ml_away_odds") or espn_fb["ml_away_odds"],
-                    "spread_home_odds": api_q.get("spread_home_odds") or espn_fb["spread_home_odds"],
-                    "spread_away_odds": api_q.get("spread_away_odds") or espn_fb["spread_away_odds"],
-                    "over_odds": api_q.get("over_odds") or espn_fb["over_odds"],
-                    "under_odds": api_q.get("under_odds") or espn_fb["under_odds"],
-                })
-                best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
-                self.vault.save_game("nfl", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
-                vault_dirty = True
+                    sim.update({
+                        "odds_source": api_q.get("source") or espn_fb["source"],
+                        "ml_home_odds": api_q.get("ml_home_odds") or espn_fb["ml_home_odds"],
+                        "ml_away_odds": api_q.get("ml_away_odds") or espn_fb["ml_away_odds"],
+                        "spread_home_odds": api_q.get("spread_home_odds") or espn_fb["spread_home_odds"],
+                        "spread_away_odds": api_q.get("spread_away_odds") or espn_fb["spread_away_odds"],
+                        "over_odds": api_q.get("over_odds") or espn_fb["over_odds"],
+                        "under_odds": api_q.get("under_odds") or espn_fb["under_odds"],
+                    })
+                    best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
+                    self.vault.save_game("nfl", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
+                    vault_dirty = True
 
             audit_status = self._eval_pick_outcome(best_pick, status_type, h_score, a_score, sim, h_abbr)
             out.append({
@@ -742,7 +740,6 @@ class BlitzEngine:
             curr_week = int(r_curr.json().get("week", {}).get("number", 13))
             curr_games = self._fetch_espn_week(curr_week)
 
-            # Solo muestra y congela la semana en curso (no anticipa curr_week + 1 sin momios ni bajas reales)
             self.upcoming_predictions = [g for g in curr_games if g["status"] != "post"] or curr_games
             self.upcoming_parlays = self._build_week_parlays(self.upcoming_predictions, curr_week)
 
