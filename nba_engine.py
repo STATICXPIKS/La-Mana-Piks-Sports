@@ -448,8 +448,9 @@ class DunkEngine:
 
         h_inj_list = self.injuries.get(home_team, [])
         a_inj_list = self.injuries.get(away_team, [])
-        h_inj_pts = min(8.5, sum(x["impact_pts"] for x in h_inj_list[:6]))
-        a_inj_pts = min(8.5, sum(x["impact_pts"] for x in a_inj_list[:6]))
+        # Factor 0.45 porque el 60% de los promedios ya son últimos 10 juegos y 32% está anclado al mercado
+        h_inj_pts = min(4.0, sum(x["impact_pts"] for x in h_inj_list[:5]) * 0.45)
+        a_inj_pts = min(4.0, sum(x["impact_pts"] for x in a_inj_list[:5]) * 0.45)
 
         h_fat_adj, h_b2b = self._compute_fatigue_adjustment(home_team, is_away=False, game_date_str=game_date_str)
         a_fat_adj, a_b2b = self._compute_fatigue_adjustment(away_team, is_away=True, game_date_str=game_date_str)
