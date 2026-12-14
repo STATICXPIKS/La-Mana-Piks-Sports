@@ -56,11 +56,11 @@ def norm_nhl(abbr: str) -> str:
 class FrostEngine:
     def __init__(self):
         self.state = self._load_json(NHL_STATE_FILE, {
-            "version": "FROST-IA v1.0",
-            "weight_poisson": 0.65,
-            "weight_ml": 0.35,
+            "version": "FROST-IA v2.0",
+            "weight_poisson": 0.62,
+            "weight_ml": 0.38,
             "goals_mae": 1.65,
-            "home_ice_adv": 0.24,
+            "home_ice_adv": 0.22,
             "total_mae": 1.80,
             "last_calibrated": datetime.now(timezone.utc).isoformat(),
             "calibration_log": [],
@@ -77,6 +77,7 @@ class FrostEngine:
         self.daily_parlays = {}
         self.audit_days = []
         self.yesterday_teams = set()
+        self.league_avg_goals = 3.05
 
     def _load_json(self, path, default):
         if os.path.exists(path):
@@ -92,10 +93,11 @@ class FrostEngine:
             json.dump(self.state, f, indent=2)
 
     def fetch_nhl_standings_and_history(self):
-        print("[FROST-IA] Sincronizando estadísticas NHL 2025-26 y 2026-27...")
+        print("[FROST-IA] Sincronizando estadísticas reales NHL 2025-26 y 2026-27...")
         try:
             r = requests.get("https://api-web.nhle.com/v1/standings/now", timeout=10)
             standings = r.json().get("standings", [])
+            gf_all, gp_all = 0, 0
             for row in standings:
                 abbr = norm_nhl(row.get("teamAbbrev", {}).get("default", ""))
                 if abbr not in NHL_TEAMS:
@@ -110,9 +112,12 @@ class FrostEngine:
                 l10_w = int(row.get("l10Wins", 5))
                 l10_l = int(row.get("l10Losses", 5))
 
+                gf_all += gf
+                gp_all += gp
+
                 gf_pg = gf / gp
                 ga_pg = ga / gp
-                form_factor = (l10_w - l10_l) * 0.03
+                form_factor = (l10_w - l10_l) * 0.025
                 xgf_pg = round(gf_pg * 0.96 + form_factor, 2)
                 xga_pg = round(ga_pg * 0.96 - form_factor, 2)
                 sv_pct = round(min(0.930, max(0.880, 1.0 - (ga_pg / 30.5))), 3)
@@ -144,12 +149,14 @@ class FrostEngine:
                     "elo": 1500.0,
                     "pyth_pct": round(pyth * 100, 1),
                 }
+            if gp_all > 0:
+                self.league_avg_goals = round(gf_all / gp_all, 3)
         except Exception as e:
             print(f"[WARN] NHL Standings: {e}")
 
         hist_games = []
         for season_id in ["20252026", "20262027"]:
-            for team in list(NHL_TEAMS.keys())[:16]:
+            for team in list(NHL_TEAMS.keys()):
                 try:
                     url = f"https://api-web.nhle.com/v1/club-schedule-season/{team}/{season_id}"
                     res = requests.get(url, timeout=6).json()
@@ -177,6 +184,10 @@ class FrostEngine:
             return pd.DataFrame()
 
         df_games = pd.DataFrame(hist_games).drop_duplicates(subset=["game_id"]).sort_values("date")
+        if len(df_games) >= 40:
+            real_hia = float((df_games["home_score"] - df_games["away_score"]).mean())
+            self.state["home_ice_adv"] = round(float(np.clip(real_hia, 0.12, 0.34)), 2)
+
         elo = {t: 1500.0 for t in NHL_TEAMS}
         curr_s = "20252026"
         elo_rows = []
@@ -223,18 +234,18 @@ class FrostEngine:
         df_ml = pd.DataFrame(rows)
         features = ["elo_diff", "xgf_diff", "xga_diff", "sv_diff", "pp_pk_edge", "combined_xg"]
         X = df_ml[features]
-        self.model_margin = lgb.LGBMRegressor(n_estimators=110, learning_rate=0.04, max_depth=4, num_leaves=10, random_state=42, verbose=-1)
-        self.model_total = lgb.LGBMRegressor(n_estimators=110, learning_rate=0.04, max_depth=4, num_leaves=10, random_state=42, verbose=-1)
+        self.model_margin = lgb.LGBMRegressor(n_estimators=110, learning_rate=0.035, max_depth=3, num_leaves=8, min_child_samples=15, random_state=42, verbose=-1)
+        self.model_total = lgb.LGBMRegressor(n_estimators=110, learning_rate=0.035, max_depth=3, num_leaves=8, min_child_samples=15, random_state=42, verbose=-1)
         self.model_margin.fit(X, df_ml["actual_margin"])
         self.model_total.fit(X, df_ml["actual_total"])
 
-        val = df_ml.tail(60).copy()
-        if len(val) >= 20:
+        val = df_ml.tail(80).copy()
+        if len(val) >= 25:
             ml_margin = self.model_margin.predict(val[features])
             pois_margin = (val["elo_diff"] / 150.0) + self.state["home_ice_adv"] + (val["xgf_diff"] + val["xga_diff"]) * 0.45
             best_w = self.state["weight_poisson"]
             best_mae = 999.0
-            for w in np.linspace(0.35, 0.85, 11):
+            for w in np.linspace(0.40, 0.80, 9):
                 mae = mean_absolute_error(val["actual_margin"], w * pois_margin + (1 - w) * ml_margin)
                 if mae < best_mae:
                     best_mae = mae
@@ -306,14 +317,14 @@ class FrostEngine:
         if not hs or not as_:
             return None
 
-        league_avg_g = 3.08
+        league_avg_g = self.league_avg_goals
         h_inj_list = self.injuries.get(home_team, [])
         a_inj_list = self.injuries.get(away_team, [])
-        h_inj_g = min(0.28, sum(x["impact_pts"] for x in h_inj_list))
-        a_inj_g = min(0.28, sum(x["impact_pts"] for x in a_inj_list))
+        h_inj_g = min(0.24, sum(x["impact_pts"] for x in h_inj_list) * 0.70)
+        a_inj_g = min(0.24, sum(x["impact_pts"] for x in a_inj_list) * 0.70)
 
-        h_b2b = -0.22 if home_team in self.yesterday_teams else 0.0
-        a_b2b = -0.22 if away_team in self.yesterday_teams else 0.0
+        h_b2b = -0.20 if home_team in self.yesterday_teams else 0.0
+        a_b2b = -0.20 if away_team in self.yesterday_teams else 0.0
 
         h_special = (hs["pp_pct"] - as_["pk_pct"]) * 0.012
         a_special = (as_["pp_pct"] - hs["pk_pct"]) * 0.012
@@ -350,7 +361,7 @@ class FrostEngine:
                 "combined_xg": hs["xgf_pg"] + as_["xgf_pg"] + hs["xga_pg"] + as_["xga_pg"],
             }])
             ml_m = float(self.model_margin.predict(X_p)[0]) - h_inj_g + a_inj_g + h_b2b - a_b2b + goalie_adj_home - goalie_adj_away
-            ml_t = float(self.model_total.predict(X_p)[0]) - (h_inj_g + a_inj_g) * 0.6 + goalie_adj_home + goalie_adj_away
+            ml_t = float(self.model_total.predict(X_p)[0]) - (h_inj_g + a_inj_g) * 0.5 + goalie_adj_home + goalie_adj_away
             lambda_home_ml = max(1.4, (ml_t + ml_m) / 2.0)
             lambda_away_ml = max(1.4, (ml_t - ml_m) / 2.0)
         else:
@@ -359,8 +370,19 @@ class FrostEngine:
 
         w_p = self.state["weight_poisson"]
         w_m = self.state["weight_ml"]
-        lam_h = (w_p * lambda_home_pois) + (w_m * lambda_home_ml)
-        lam_a = (w_p * lambda_away_pois) + (w_m * lambda_away_ml)
+        raw_lam_h = (w_p * lambda_home_pois) + (w_m * lambda_home_ml)
+        raw_lam_a = (w_p * lambda_away_pois) + (w_m * lambda_away_ml)
+
+        # Anclaje bayesiano del total de goles al mercado real (55% mercado / 45% modelo)
+        if market_total is not None and (raw_lam_h + raw_lam_a) > 0:
+            raw_tot = raw_lam_h + raw_lam_a
+            blended_tot = 0.45 * raw_tot + 0.55 * float(market_total)
+            scale_t = blended_tot / raw_tot
+            lam_h = raw_lam_h * scale_t
+            lam_a = raw_lam_a * scale_t
+        else:
+            lam_h = raw_lam_h
+            lam_a = raw_lam_a
 
         rng = np.random.default_rng(abs(hash(seed_id)) % (2**32) if seed_id else None)
         reg_h = rng.poisson(lam=lam_h, size=25000)
@@ -378,7 +400,7 @@ class FrostEngine:
 
         default_pl = -1.5 if lam_h >= lam_a else 1.5
         line_pl = float(market_puckline) if market_puckline is not None else default_pl
-        line_tot = float(market_total) if market_total is not None else 6.0
+        line_tot = float(market_total) if market_total is not None else round((league_avg_g * 2.0) * 2) / 2.0
 
         margins = final_h - final_a
         totals = final_h + final_a
@@ -448,10 +470,13 @@ class FrostEngine:
                  "odds": sim.get("under_odds"), "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38)},
             ])
 
-        viable = [c for c in cands if c["prob"] >= 54.5 and c["edge"] > 1.0]
+        # Exige cuota mínima >= 1.55 (-182) para evitar momios demasiado bajos en favoritos ML
+        viable = [c for c in cands if c["prob"] >= 54.5 and c["edge"] > 1.0 and (not c["odds"] or c["odds"] >= 1.55)]
         if viable:
             return max(viable, key=lambda x: x["prob"] * 0.65 + x["edge"] * 1.2)
-        return max(cands, key=lambda x: x["prob"])
+        non_cheap = [c for c in cands if not c["odds"] or c["odds"] >= 1.50]
+        pool = non_cheap if non_cheap else cands
+        return max(pool, key=lambda x: x["prob"])
 
     def _eval_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
         if status != "post":
@@ -491,7 +516,6 @@ class FrostEngine:
             })
 
         high_conf_pool = [l for l in legs_all if l["prob"] >= 63.0]
-
         top3 = high_conf_pool[:3] if len(high_conf_pool) >= 3 else legs_all[: min(3, len(legs_all))]
 
         if len(high_conf_pool) >= 5:
