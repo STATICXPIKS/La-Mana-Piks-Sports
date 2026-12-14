@@ -56,9 +56,9 @@ def norm_abbr(abbr: str) -> str:
 class BlitzEngine:
     def __init__(self):
         self.state = self._load_json(NFL_STATE_FILE, {
-            "version": "BLITZ-IA v1.0",
-            "weight_structural": 0.65,
-            "weight_ml": 0.35,
+            "version": "BLITZ-IA v2.0",
+            "weight_structural": 0.60,
+            "weight_ml": 0.40,
             "hfa_points": 1.85,
             "std_spread": 13.4,
             "std_total": 13.8,
@@ -78,6 +78,7 @@ class BlitzEngine:
         self.upcoming_predictions = []
         self.upcoming_parlays = {}
         self.audit_weeks = []
+        self.league_avg_ppg = 22.5
 
     def _load_json(self, path, default):
         if os.path.exists(path):
@@ -93,13 +94,20 @@ class BlitzEngine:
             json.dump(self.state, f, indent=2)
 
     def fetch_historical_and_elo(self):
-        print("[BLITZ-IA] Descargando histórico NFL 2025-26 y 2026-27...")
+        print("[BLITZ-IA] Descargando histórico real NFL 2025 y 2026...")
         url_games = "https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv"
         df_games = pd.read_csv(url_games)
         df_games = df_games[df_games["season"].isin([2025, 2026])].copy()
         df_games["home_team"] = df_games["home_team"].apply(norm_abbr)
         df_games["away_team"] = df_games["away_team"].apply(norm_abbr)
         completed = df_games.dropna(subset=["home_score", "away_score"]).sort_values(["season", "week", "gameday"])
+
+        if not completed.empty:
+            self.league_avg_ppg = float((completed["home_score"].mean() + completed["away_score"].mean()) / 2.0)
+            non_neutral = completed[completed.get("location", "Home") != "Neutral"]
+            if len(non_neutral) >= 20:
+                real_hfa = float((non_neutral["home_score"] - non_neutral["away_score"]).mean())
+                self.state["hfa_points"] = round(float(np.clip(real_hfa, 1.0, 2.8)), 2)
 
         elo = {t: 1500.0 for t in NFL_TEAMS}
         current_season = 2025
@@ -112,7 +120,7 @@ class BlitzEngine:
             if h not in elo or a not in elo:
                 continue
             elo_history.append({"game_id": row["game_id"], "home_elo_pre": elo[h], "away_elo_pre": elo[a]})
-            hfa_elo = 0.0 if row.get("location") == "Neutral" else 48.0
+            hfa_elo = 0.0 if row.get("location") == "Neutral" else (self.state["hfa_points"] * 25.0)
             exp_h = 1.0 / (1.0 + 10.0 ** ((elo[a] - (elo[h] + hfa_elo)) / 400.0))
             margin = row["home_score"] - row["away_score"]
             actual_h = 1.0 if margin > 0 else (0.5 if margin == 0 else 0.0)
@@ -150,7 +158,7 @@ class BlitzEngine:
             if tg.empty:
                 continue
             pf, pa, wins, losses, ties = 0, 0, 0, 0, 0
-            margins = []
+            margins, recent_pf, recent_pa = [], [], []
             for _, r in tg.iterrows():
                 is_home = r["home_team"] == team
                 s_for = r["home_score"] if is_home else r["away_score"]
@@ -158,6 +166,8 @@ class BlitzEngine:
                 pf += s_for
                 pa += s_agt
                 margins.append(s_for - s_agt)
+                recent_pf.append(s_for)
+                recent_pa.append(s_agt)
                 if s_for > s_agt:
                     wins += 1
                 elif s_for < s_agt:
@@ -166,10 +176,17 @@ class BlitzEngine:
                     ties += 1
 
             gp = max(wins + losses + ties, 1)
-            pf_pg = pf / gp
-            pa_pg = pa / gp
-            off_epa = round((pf_pg - 22.2) / 52.0, 3)
-            def_epa = round((pa_pg - 22.2) / 52.0, 3)
+            pf_season = pf / gp
+            pa_season = pa / gp
+            pf_l5 = float(np.mean(recent_pf[-5:])) if recent_pf else pf_season
+            pa_l5 = float(np.mean(recent_pa[-5:])) if recent_pa else pa_season
+
+            # Mezcla real: 55% temporada completa + 45% forma reciente (últimos 5 juegos)
+            pf_pg = 0.55 * pf_season + 0.45 * pf_l5
+            pa_pg = 0.55 * pa_season + 0.45 * pa_l5
+
+            off_epa = round((pf_pg - self.league_avg_ppg) / 52.0, 3)
+            def_epa = round((pa_pg - self.league_avg_ppg) / 52.0, 3)
             l4_margin = float(np.mean(margins[-4:])) if margins else 0.0
             pyth = (pf ** 2.37) / ((pf ** 2.37) + (pa ** 2.37)) if (pf + pa) > 0 else 0.500
             qb_info = qb_map.get(team, {"qb_name": "QB Titular", "qb_epa": off_epa})
@@ -218,8 +235,8 @@ class BlitzEngine:
         df_ml = pd.DataFrame(rows)
         features = ["elo_diff", "off_epa_diff", "def_epa_diff", "qb_epa_diff", "combined_pf", "combined_pa", "is_dome"]
         X = df_ml[features]
-        self.model_spread = lgb.LGBMRegressor(n_estimators=120, learning_rate=0.04, max_depth=4, num_leaves=12, random_state=42, verbose=-1)
-        self.model_total = lgb.LGBMRegressor(n_estimators=120, learning_rate=0.04, max_depth=4, num_leaves=12, random_state=42, verbose=-1)
+        self.model_spread = lgb.LGBMRegressor(n_estimators=120, learning_rate=0.035, max_depth=3, num_leaves=8, min_child_samples=15, random_state=42, verbose=-1)
+        self.model_total = lgb.LGBMRegressor(n_estimators=120, learning_rate=0.035, max_depth=3, num_leaves=8, min_child_samples=15, random_state=42, verbose=-1)
         self.model_spread.fit(X, df_ml["actual_margin"])
         self.model_total.fit(X, df_ml["actual_total"])
 
@@ -229,7 +246,7 @@ class BlitzEngine:
             struct_pred_spread = (val_df["elo_diff"] / 25.0) + self.state["hfa_points"] + (val_df["off_epa_diff"] + val_df["def_epa_diff"]) * 12.0
             best_w = self.state["weight_structural"]
             best_mae = 999.0
-            for w in np.linspace(0.35, 0.85, 11):
+            for w in np.linspace(0.40, 0.80, 9):
                 blend = w * struct_pred_spread + (1 - w) * ml_pred_spread
                 mae = mean_absolute_error(val_df["actual_margin"], blend)
                 if mae < best_mae:
@@ -238,7 +255,8 @@ class BlitzEngine:
 
             residuals_spread = val_df["actual_margin"] - (best_w * struct_pred_spread + (1 - best_w) * ml_pred_spread)
             ml_pred_total = self.model_total.predict(val_df[features])
-            residuals_total = val_df["actual_total"] - ml_pred_total
+            struct_pred_total = (val_df["combined_pf"] + val_df["combined_pa"]) / 2.0
+            residuals_total = val_df["actual_total"] - (best_w * struct_pred_total + (1 - best_w) * ml_pred_total)
 
             v_num = float(self.state["version"].split("v")[-1]) + 0.1
             self.state["version"] = f"BLITZ-IA v{v_num:.1f}"
@@ -246,8 +264,8 @@ class BlitzEngine:
             self.state["weight_ml"] = round(1.0 - best_w, 2)
             self.state["spread_mae"] = round(float(best_mae), 2)
             self.state["total_mae"] = round(float(mean_absolute_error(val_df["actual_total"], ml_pred_total)), 2)
-            self.state["std_spread"] = round(float(np.clip(np.std(residuals_spread), 11.5, 15.0)), 2)
-            self.state["std_total"] = round(float(np.clip(np.std(residuals_total), 12.0, 15.5)), 2)
+            self.state["std_spread"] = round(float(np.clip(np.std(residuals_spread), 12.2, 15.0)), 2)
+            self.state["std_total"] = round(float(np.clip(np.std(residuals_total), 12.8, 15.8)), 2)
             self.state["last_calibrated"] = datetime.now(timezone.utc).isoformat()
             self.state["calibration_log"].append({
                 "timestamp": self.state["last_calibrated"],
@@ -394,25 +412,23 @@ class BlitzEngine:
                 condition_txt = str(live_weather.get("displayValue", "Exterior"))
 
                 if any(w in disp for w in ["snow", "blizzard", "nieve", "sleet"]):
-                    weather_total_adj -= 5.8
+                    weather_total_adj -= 3.8
                 elif any(w in disp for w in ["heavy rain", "thunderstorm", "tormenta"]):
-                    weather_total_adj -= 5.2
+                    weather_total_adj -= 3.4
                 elif any(w in disp for w in ["rain", "showers", "lluvia", "drizzle"]):
-                    weather_total_adj -= 4.2
+                    weather_total_adj -= 2.5
 
-                if "wind" in disp or wind_kmh >= 24:
-                    weather_total_adj -= 2.4
-                elif temp_c <= 0:
+                if "wind" in disp or wind_kmh >= 26:
                     weather_total_adj -= 1.6
             except Exception:
-                weather_total_adj = -2.0 if wind_kmh >= 20 else 0.0
+                weather_total_adj = -1.2 if wind_kmh >= 24 else 0.0
         else:
-            weather_total_adj = -2.2 if (roof == "Outdoor" and wind_kmh >= 20) else (-1.0 if (roof == "Outdoor" and temp_c <= 2) else 0.0)
+            weather_total_adj = -1.2 if (roof == "Outdoor" and wind_kmh >= 24) else 0.0
 
         h_inj_list = self.injuries.get(home_team, [])
         a_inj_list = self.injuries.get(away_team, [])
-        h_inj_pts = min(4.5, sum(x["impact_pts"] for x in h_inj_list[:5]) * 0.55)
-        a_inj_pts = min(4.5, sum(x["impact_pts"] for x in a_inj_list[:5]) * 0.55)
+        h_inj_pts = min(4.0, sum(x["impact_pts"] for x in h_inj_list[:5]) * 0.50)
+        a_inj_pts = min(4.0, sum(x["impact_pts"] for x in a_inj_list[:5]) * 0.50)
 
         epa_margin = ((hs["off_epa"] - as_["def_epa"]) - (as_["off_epa"] - hs["def_epa"])) * 24.0
         elo_margin = (hs["elo"] - as_["elo"]) / 25.0
@@ -430,7 +446,8 @@ class BlitzEngine:
             + custom_qb_adj_home
             - custom_qb_adj_away
         )
-        struct_total = ((hs["pf_pg"] + as_["pa_pg"]) / 2.0) + ((as_["pf_pg"] + hs["pa_pg"]) / 2.0) + weather_total_adj - (h_inj_pts + a_inj_pts) * 0.45 + custom_qb_adj_home + custom_qb_adj_away
+        # Ajuste de lesiones en total moderado (0.25x) porque los equipos suplentes también anotan
+        struct_total = ((hs["pf_pg"] + as_["pa_pg"]) / 2.0) + ((as_["pf_pg"] + hs["pa_pg"]) / 2.0) + weather_total_adj - (h_inj_pts + a_inj_pts) * 0.25 + custom_qb_adj_home + custom_qb_adj_away
 
         if self.model_spread is not None and self.model_total is not None:
             X_pred = pd.DataFrame([{
@@ -443,15 +460,26 @@ class BlitzEngine:
                 "is_dome": 1 if roof in ["Dome", "Retractable"] else 0,
             }])
             ml_margin = float(self.model_spread.predict(X_pred)[0]) - h_inj_pts + a_inj_pts + custom_qb_adj_home - custom_qb_adj_away
-            ml_total = float(self.model_total.predict(X_pred)[0]) + weather_total_adj - (h_inj_pts + a_inj_pts) * 0.45 + custom_qb_adj_home + custom_qb_adj_away
+            ml_total = float(self.model_total.predict(X_pred)[0]) + weather_total_adj - (h_inj_pts + a_inj_pts) * 0.25 + custom_qb_adj_home + custom_qb_adj_away
         else:
             ml_margin = struct_margin
             ml_total = struct_total
 
         w_s = self.state["weight_structural"]
         w_m = self.state["weight_ml"]
-        proj_margin = (w_s * struct_margin) + (w_m * ml_margin)
-        proj_total = (w_s * struct_total) + (w_m * ml_total)
+        raw_margin = (w_s * struct_margin) + (w_m * ml_margin)
+        raw_total = (w_s * struct_total) + (w_m * ml_total)
+
+        # Anclaje bayesiano al mercado real (35% margen / 55% total) para evitar sesgo sistemático al Under
+        if market_spread is not None:
+            proj_margin = (0.65 * raw_margin) + (0.35 * (-float(market_spread)))
+        else:
+            proj_margin = raw_margin
+
+        if market_total is not None:
+            proj_total = (0.45 * raw_total) + (0.55 * float(market_total))
+        else:
+            proj_total = raw_total
 
         proj_home_pts = round((proj_total + proj_margin) / 2.0, 1)
         proj_away_pts = round((proj_total - proj_margin) / 2.0, 1)
@@ -544,15 +572,16 @@ class BlitzEngine:
              "odds": sim.get("spread_away_odds"), "edge": calc_ev(sim["prob_away_cover"], sim.get("spread_away_odds"), 52.38)},
         ]
 
-        if abs(sim["proj_total"] - sim["market_total"]) >= 3.5:
+        # Exige desviación real >= 5.0 pts respecto a la línea para recomendar Over/Under
+        if abs(sim["proj_total"] - sim["market_total"]) >= 5.0:
             cands.extend([
-                {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Pts", "prob": sim["prob_over"],
-                 "odds": sim.get("over_odds"), "edge": calc_ev(sim["prob_over"], sim.get("over_odds"), 52.38)},
-                {"market": "TOTAL", "side": "UNDER", "label": f"Under {sim['market_total']} Pts", "prob": sim["prob_under"],
-                 "odds": sim.get("under_odds"), "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38)},
+                {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Pts", "prob": min(73.0, sim["prob_over"]),
+                 "odds": sim.get("over_odds"), "edge": calc_ev(min(73.0, sim["prob_over"]), sim.get("over_odds"), 52.38)},
+                {"market": "TOTAL", "side": "UNDER", "label": f"Under {sim['market_total']} Pts", "prob": min(73.0, sim["prob_under"]),
+                 "odds": sim.get("under_odds"), "edge": calc_ev(min(73.0, sim["prob_under"]), sim.get("under_odds"), 52.38)},
             ])
 
-        viable = [c for c in cands if c["prob"] >= 54.5 and c["edge"] > 1.0]
+        viable = [c for c in cands if c["prob"] >= 54.5 and c["edge"] > 1.0 and (not c["odds"] or c["odds"] >= 1.50)]
         if viable:
             return max(viable, key=lambda x: x["prob"] * 0.65 + x["edge"] * 1.2)
         return max(cands, key=lambda x: x["prob"])
@@ -595,7 +624,6 @@ class BlitzEngine:
             })
 
         high_conf_pool = [l for l in legs_all if l["prob"] >= 63.0]
-
         top3 = high_conf_pool[:3] if len(high_conf_pool) >= 3 else legs_all[: min(3, len(legs_all))]
 
         if len(high_conf_pool) >= 5:
