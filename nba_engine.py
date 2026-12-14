@@ -53,7 +53,7 @@ def norm_nba(abbr: str) -> str:
 class DunkEngine:
     def __init__(self):
         self.state = self._load_json(NBA_STATE_FILE, {
-            "version": "DUNK-IA v2.0",
+            "version": "DUNK-IA v2.2",
             "weight_efficiency": 0.62,
             "weight_ml": 0.38,
             "home_court_adv": 2.4,
@@ -140,6 +140,10 @@ class DunkEngine:
             self.cup_total_delta = float(np.clip(cup_df["total_pts"].mean() - reg_df["total_pts"].mean(), -3.0, 3.5))
         else:
             self.cup_total_delta = 0.0
+
+        if len(df_games) >= 40:
+            real_hca = float((df_games["home_score"] - df_games["away_score"]).mean())
+            self.state["home_court_adv"] = round(float(np.clip(real_hca, 1.5, 3.4)), 2)
 
         elo = {t: 1500.0 for t in NBA_TEAMS}
         curr_s = 2026
@@ -281,7 +285,7 @@ class DunkEngine:
             ml_total = self.model_total.predict(val[features])
             res_total = val["actual_total"] - ml_total
 
-            v_num = max(2.0, float(self.state["version"].split("v")[-1]) + 0.1)
+            v_num = max(2.2, float(self.state["version"].split("v")[-1]) + 0.1)
             self.state["version"] = f"DUNK-IA v{v_num:.1f}"
             self.state["weight_efficiency"] = best_w
             self.state["weight_ml"] = round(1.0 - best_w, 2)
@@ -476,7 +480,7 @@ class DunkEngine:
             + custom_adj_home
             - custom_adj_away
         )
-        eff_total = ((h_exp_ortg + a_exp_ortg) * expected_pace / 100.0) + cup_adj - (h_inj_pts + a_inj_pts) * 0.50 + (h_fat_adj + a_fat_adj) * 0.4 + custom_adj_home + custom_adj_away
+        eff_total = ((h_exp_ortg + a_exp_ortg) * expected_pace / 100.0) + cup_adj - (h_inj_pts + a_inj_pts) * 0.30 + (h_fat_adj + a_fat_adj) * 0.30 + custom_adj_home + custom_adj_away
 
         if self.model_spread is not None and self.model_total is not None:
             X_p = pd.DataFrame([{
@@ -489,7 +493,7 @@ class DunkEngine:
                 "is_cup": int(is_nba_cup),
             }])
             ml_margin = float(self.model_spread.predict(X_p)[0]) - h_inj_pts + a_inj_pts + h_fat_adj - a_fat_adj + custom_adj_home - custom_adj_away
-            ml_total = float(self.model_total.predict(X_p)[0]) + cup_adj - (h_inj_pts + a_inj_pts) * 0.50 + custom_adj_home + custom_adj_away
+            ml_total = float(self.model_total.predict(X_p)[0]) + cup_adj - (h_inj_pts + a_inj_pts) * 0.30 + custom_adj_home + custom_adj_away
         else:
             ml_margin = eff_margin
             ml_total = eff_total
@@ -500,12 +504,13 @@ class DunkEngine:
         raw_total = (w_e * eff_total) + (w_m * ml_total)
 
         if market_spread is not None:
-            proj_margin = (0.68 * raw_margin) + (0.32 * (-float(market_spread)))
+            proj_margin = (0.65 * raw_margin) + (0.35 * (-float(market_spread)))
         else:
             proj_margin = raw_margin
 
+        # Anclaje bayesiano del total al mercado real (55% línea / 45% modelo) para evitar sesgo al Under
         if market_total is not None:
-            proj_total = (0.65 * raw_total) + (0.35 * float(market_total))
+            proj_total = (0.45 * raw_total) + (0.55 * float(market_total))
         else:
             proj_total = (0.75 * raw_total) + (0.25 * league_avg_total)
 
@@ -581,20 +586,28 @@ class DunkEngine:
              "odds": sim.get("spread_home_odds"), "edge": calc_ev(sim["prob_home_cover"], sim.get("spread_home_odds"), 52.38)},
             {"market": "SPREAD", "side": away, "label": f"{away} {sp_a:+g} (Spread)", "prob": sim["prob_away_cover"],
              "odds": sim.get("spread_away_odds"), "edge": calc_ev(sim["prob_away_cover"], sim.get("spread_away_odds"), 52.38)},
-            {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Pts", "prob": sim["prob_over"],
-             "odds": sim.get("over_odds"), "edge": calc_ev(sim["prob_over"], sim.get("over_odds"), 52.38)},
-            {"market": "TOTAL", "side": "UNDER", "label": f"Under {sim['market_total']} Pts", "prob": sim["prob_under"],
-             "odds": sim.get("under_odds"), "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38)},
             {"market": "ML", "side": home, "label": f"{home} gana (ML)", "prob": sim["prob_home_win"],
              "odds": sim.get("ml_home_odds"), "edge": calc_ev(sim["prob_home_win"], sim.get("ml_home_odds"), ml_imp_h)},
             {"market": "ML", "side": away, "label": f"{away} gana (ML)", "prob": sim["prob_away_win"],
              "odds": sim.get("ml_away_odds"), "edge": calc_ev(sim["prob_away_win"], sim.get("ml_away_odds"), 100.0 - ml_imp_h)},
         ]
 
-        viable = [c for c in cands if c["prob"] >= 54.5 and c["edge"] > 1.5 and (not c["odds"] or c["odds"] >= 1.42)]
+        # Solo incluye Over/Under si hay una ventaja real >= 4.5 pts respecto a la línea
+        if abs(sim["proj_total"] - sim["market_total"]) >= 4.5:
+            cands.extend([
+                {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Pts", "prob": min(74.0, sim["prob_over"]),
+                 "odds": sim.get("over_odds"), "edge": calc_ev(min(74.0, sim["prob_over"]), sim.get("over_odds"), 52.38)},
+                {"market": "TOTAL", "side": "UNDER", "label": f"Under {sim['market_total']} Pts", "prob": min(74.0, sim["prob_under"]),
+                 "odds": sim.get("under_odds"), "edge": calc_ev(min(74.0, sim["prob_under"]), sim.get("under_odds"), 52.38)},
+            ])
+
+        # Exige cuota mínima >= 1.52 (-192) para evitar momios demasiado bajos en favoritos ML
+        viable = [c for c in cands if c["prob"] >= 54.5 and c["edge"] > 1.5 and (not c["odds"] or c["odds"] >= 1.52)]
         if viable:
             return max(viable, key=lambda x: x["prob"] * 0.65 + x["edge"] * 1.2)
-        return max(cands, key=lambda x: x["prob"])
+        non_cheap = [c for c in cands if not c["odds"] or c["odds"] >= 1.50]
+        pool = non_cheap if non_cheap else cands
+        return max(pool, key=lambda x: x["prob"])
 
     def _eval_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
         if status != "post":
@@ -634,7 +647,6 @@ class DunkEngine:
             })
 
         high_conf_pool = [l for l in legs_all if l["prob"] >= 63.0]
-
         top3 = high_conf_pool[:3] if len(high_conf_pool) >= 3 else legs_all[: min(3, len(legs_all))]
 
         if len(high_conf_pool) >= 5:
