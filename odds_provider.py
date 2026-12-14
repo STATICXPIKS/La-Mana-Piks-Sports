@@ -5,7 +5,7 @@ import requests
 from datetime import datetime, timezone, timedelta
 
 ODDS_CACHE_FILE = "odds_cache.json"
-CACHE_TTL_SECONDS = 3600  # 60 minutos exactos
+CACHE_TTL_SECONDS = 7200  # 2 horas exactas (120 minutos)
 
 SPORT_KEYS = {
     "nba": "basketball_nba",
@@ -101,7 +101,6 @@ def estimate_ml_from_spread(spread_home: float | None, sport: str) -> tuple[floa
         return None, None
     sp = float(spread_home)
     if sport == "nhl":
-        # En NHL el puckline estándar es -1.5 / +1.5
         return (1.62, 2.35) if sp < 0 else (2.35, 1.62)
     step = 0.031 if sport == "nfl" else 0.030
     imp_h = min(0.90, max(0.10, 0.50 - sp * step))
@@ -114,6 +113,8 @@ def estimate_ml_from_spread(spread_home: float | None, sport: str) -> tuple[floa
 class OddsProvider:
     def __init__(self):
         self.cache = self._load_cache()
+        self.cache.setdefault("key_credits", {})
+        self.cache.setdefault("active_key_idx", 0)
 
     def _load_cache(self) -> dict:
         if os.path.exists(ODDS_CACHE_FILE):
@@ -122,7 +123,13 @@ class OddsProvider:
                     return json.load(f)
             except Exception:
                 pass
-        return {"sports": {}, "credits_remaining": 500, "paused_month": None}
+        return {
+            "sports": {},
+            "credits_remaining": 1000,
+            "key_credits": {},
+            "active_key_idx": 0,
+            "paused_month": None,
+        }
 
     def _save_cache(self):
         try:
@@ -130,6 +137,14 @@ class OddsProvider:
                 json.dump(self.cache, f, indent=2)
         except Exception as e:
             print(f"[WARN] No se pudo guardar odds_cache.json: {e}")
+
+    def _get_api_keys(self) -> list[str]:
+        keys = []
+        for var_name in ["ODDS_API_KEY", "ODDS_API_KEY_2", "THE_ODDS_API_KEY", "THE_ODDS_API_KEY_2"]:
+            val = os.environ.get(var_name, "").strip()
+            if val and val not in keys:
+                keys.append(val)
+        return keys
 
     def _is_active_window_cdmx(self) -> bool:
         now_mx = datetime.now(timezone(timedelta(hours=-6)))
@@ -147,7 +162,9 @@ class OddsProvider:
 
         if self.cache.get("paused_month") and self.cache["paused_month"] != curr_month:
             self.cache["paused_month"] = None
-            self.cache["credits_remaining"] = 500
+            self.cache["key_credits"] = {}
+            self.cache["active_key_idx"] = 0
+            self.cache["credits_remaining"] = 1000
 
         sport_entry = self.cache.get("sports", {}).get(sport, {})
         cached_data = sport_entry.get("data", {})
@@ -161,31 +178,70 @@ class OddsProvider:
 
         merged_map = {}
 
-        # NIVEL 1: The Odds API (regiones us,us2,eu)
-        api_key = os.environ.get("ODDS_API_KEY", "").strip()
-        if api_key and self.cache.get("paused_month") != curr_month and self._is_active_window_cdmx():
-            try:
-                url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds/"
-                params = {
-                    "apiKey": api_key,
-                    "regions": "us,us2,eu",
-                    "markets": "h2h,spreads,totals",
-                    "oddsFormat": "decimal",
-                    "bookmakers": "betrivers,unibet,pinnacle,draftkings,fanduel,betmgm,bovada,betonlineag,hardrockbet",
-                }
-                resp = requests.get(url, params=params, timeout=10)
+        # NIVEL 1: The Odds API con rotación automática de hasta 2 llaves y caché de 2 horas
+        api_keys = self._get_api_keys()
+        if api_keys and self.cache.get("paused_month") != curr_month and self._is_active_window_cdmx():
+            total_keys = len(api_keys)
+            start_idx = int(self.cache.get("active_key_idx", 0)) % total_keys
+            all_keys_exhausted = True
 
-                rem = resp.headers.get("x-requests-remaining")
-                if rem is not None:
-                    rem_int = int(float(rem))
-                    self.cache["credits_remaining"] = rem_int
-                    if rem_int <= 20:
-                        self.cache["paused_month"] = curr_month
+            for offset in range(total_keys):
+                idx = (start_idx + offset) % total_keys
+                api_key = api_keys[idx]
+                key_tag = f"key_{idx + 1}"
 
-                if resp.status_code == 200:
-                    merged_map = self._parse_odds_response(resp.json(), sport)
-            except Exception as e:
-                print(f"[WARN] Error conectando The Odds API ({sport}): {e}")
+                known_rem = self.cache.get("key_credits", {}).get(key_tag)
+                if known_rem is not None and known_rem <= 5:
+                    continue
+
+                all_keys_exhausted = False
+                try:
+                    url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds/"
+                    params = {
+                        "apiKey": api_key,
+                        "regions": "us,us2,eu",
+                        "markets": "h2h,spreads,totals",
+                        "oddsFormat": "decimal",
+                        "bookmakers": "betrivers,unibet,pinnacle,draftkings,fanduel,betmgm,bovada,betonlineag,hardrockbet",
+                    }
+                    resp = requests.get(url, params=params, timeout=10)
+
+                    rem = resp.headers.get("x-requests-remaining")
+                    if rem is not None:
+                        rem_int = int(float(rem))
+                        self.cache.setdefault("key_credits", {})[key_tag] = rem_int
+                        # Suma créditos conocidos de todas las llaves configuradas
+                        total_rem = sum(
+                            self.cache["key_credits"].get(f"key_{i + 1}", 500)
+                            for i in range(total_keys)
+                        )
+                        self.cache["credits_remaining"] = total_rem
+
+                        if rem_int <= 5:
+                            print(f"[OddsProvider] Llave #{idx + 1} con {rem_int} créditos; rotando a la siguiente...")
+                            if total_keys > 1 and offset < total_keys - 1:
+                                continue
+
+                    if resp.status_code in (401, 402, 429):
+                        self.cache.setdefault("key_credits", {})[key_tag] = 0
+                        print(f"[OddsProvider] Llave #{idx + 1} agotada/inválida ({resp.status_code}). Rotando...")
+                        continue
+
+                    if resp.status_code == 200:
+                        merged_map = self._parse_odds_response(resp.json(), sport)
+                        self.cache["active_key_idx"] = idx
+                        print(
+                            f"[OddsProvider] {sport.upper()} cargado con Llave #{idx + 1} "
+                            f"(restantes llave: {self.cache['key_credits'].get(key_tag)}, total: {self.cache['credits_remaining']})"
+                        )
+                        break
+
+                except Exception as e:
+                    print(f"[WARN] Error conectando The Odds API Llave #{idx + 1} ({sport}): {e}")
+
+            if all_keys_exhausted:
+                self.cache["paused_month"] = curr_month
+                self.cache["credits_remaining"] = 0
 
         # NIVEL 2: Action Network API pública
         try:
