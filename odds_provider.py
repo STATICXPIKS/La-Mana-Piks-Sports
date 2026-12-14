@@ -5,7 +5,7 @@ import requests
 from datetime import datetime, timezone, timedelta
 
 ODDS_CACHE_FILE = "odds_cache.json"
-CACHE_TTL_SECONDS = 7200  # 2 horas exactas (120 minutos)
+CACHE_TTL_SECONDS = 10800  # 3 horas (máximo 4 rondas al día)
 
 SPORT_KEYS = {
     "nba": "basketball_nba",
@@ -125,7 +125,7 @@ class OddsProvider:
                 pass
         return {
             "sports": {},
-            "credits_remaining": 1000,
+            "credits_remaining": 1500,
             "key_credits": {},
             "active_key_idx": 0,
             "paused_month": None,
@@ -140,15 +140,28 @@ class OddsProvider:
 
     def _get_api_keys(self) -> list[str]:
         keys = []
-        for var_name in ["ODDS_API_KEY", "ODDS_API_KEY_2", "THE_ODDS_API_KEY", "THE_ODDS_API_KEY_2"]:
+        env_vars = [
+            "ODDS_API_KEY",
+            "ODDS_API_KEY_2",
+            "ODDS_API_KEY_3",
+            "THE_ODDS_API_KEY",
+            "THE_ODDS_API_KEY_2",
+            "THE_ODDS_API_KEY_3",
+        ]
+        for var_name in env_vars:
             val = os.environ.get(var_name, "").strip()
             if val and val not in keys:
                 keys.append(val)
         return keys
 
-    def _is_active_window_cdmx(self) -> bool:
-        now_mx = datetime.now(timezone(timedelta(hours=-6)))
-        return 8 <= now_mx.hour <= 22
+    def _should_query_odds_api(self, sport: str, now_mx: datetime) -> bool:
+        # Ventana activa 10:00 AM a 9:00 PM CDMX (cubre toda la cartelera del día)
+        if not (10 <= now_mx.hour <= 21):
+            return False
+        # NFL: evita gastar créditos martes (1) y miércoles (2) cuando no hay partidos cercanos
+        if sport == "nfl" and now_mx.weekday() in (1, 2):
+            return False
+        return True
 
     def get_sport_odds_map(self, sport: str, has_upcoming_games: bool = True) -> dict:
         sport = sport.lower()
@@ -164,7 +177,7 @@ class OddsProvider:
             self.cache["paused_month"] = None
             self.cache["key_credits"] = {}
             self.cache["active_key_idx"] = 0
-            self.cache["credits_remaining"] = 1000
+            self.cache["credits_remaining"] = 1500
 
         sport_entry = self.cache.get("sports", {}).get(sport, {})
         cached_data = sport_entry.get("data", {})
@@ -178,9 +191,13 @@ class OddsProvider:
 
         merged_map = {}
 
-        # NIVEL 1: The Odds API con rotación automática de hasta 2 llaves y caché de 2 horas
+        # NIVEL 1: The Odds API (solo región 'us' = 3 créditos en vez de 9 + rotación de 3 llaves)
         api_keys = self._get_api_keys()
-        if api_keys and self.cache.get("paused_month") != curr_month and self._is_active_window_cdmx():
+        if (
+            api_keys
+            and self.cache.get("paused_month") != curr_month
+            and self._should_query_odds_api(sport, now_mx)
+        ):
             total_keys = len(api_keys)
             start_idx = int(self.cache.get("active_key_idx", 0)) % total_keys
             all_keys_exhausted = True
@@ -191,7 +208,7 @@ class OddsProvider:
                 key_tag = f"key_{idx + 1}"
 
                 known_rem = self.cache.get("key_credits", {}).get(key_tag)
-                if known_rem is not None and known_rem <= 5:
+                if known_rem is not None and known_rem <= 3:
                     continue
 
                 all_keys_exhausted = False
@@ -199,10 +216,10 @@ class OddsProvider:
                     url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds/"
                     params = {
                         "apiKey": api_key,
-                        "regions": "us,us2,eu",
+                        "regions": "us",
                         "markets": "h2h,spreads,totals",
                         "oddsFormat": "decimal",
-                        "bookmakers": "betrivers,unibet,pinnacle,draftkings,fanduel,betmgm,bovada,betonlineag,hardrockbet",
+                        "bookmakers": "betrivers,draftkings,fanduel,betmgm,bovada,betonlineag,hardrockbet",
                     }
                     resp = requests.get(url, params=params, timeout=10)
 
@@ -210,14 +227,13 @@ class OddsProvider:
                     if rem is not None:
                         rem_int = int(float(rem))
                         self.cache.setdefault("key_credits", {})[key_tag] = rem_int
-                        # Suma créditos conocidos de todas las llaves configuradas
                         total_rem = sum(
                             self.cache["key_credits"].get(f"key_{i + 1}", 500)
                             for i in range(total_keys)
                         )
                         self.cache["credits_remaining"] = total_rem
 
-                        if rem_int <= 5:
+                        if rem_int <= 3:
                             print(f"[OddsProvider] Llave #{idx + 1} con {rem_int} créditos; rotando a la siguiente...")
                             if total_keys > 1 and offset < total_keys - 1:
                                 continue
@@ -231,7 +247,7 @@ class OddsProvider:
                         merged_map = self._parse_odds_response(resp.json(), sport)
                         self.cache["active_key_idx"] = idx
                         print(
-                            f"[OddsProvider] {sport.upper()} cargado con Llave #{idx + 1} "
+                            f"[OddsProvider] {sport.upper()} OK con Llave #{idx + 1} "
                             f"(restantes llave: {self.cache['key_credits'].get(key_tag)}, total: {self.cache['credits_remaining']})"
                         )
                         break
@@ -243,7 +259,7 @@ class OddsProvider:
                 self.cache["paused_month"] = curr_month
                 self.cache["credits_remaining"] = 0
 
-        # NIVEL 2: Action Network API pública
+        # NIVEL 2: Action Network API pública (gratis, 0 créditos)
         try:
             an_map = self._fetch_action_network_odds(sport)
             for k, v in an_map.items():
@@ -334,7 +350,7 @@ class OddsProvider:
         return out
 
     def _parse_odds_response(self, events: list, sport: str = "") -> dict:
-        priority = ["betrivers", "unibet", "pinnacle", "draftkings", "fanduel", "betmgm", "bovada", "betonlineag", "hardrockbet"]
+        priority = ["betrivers", "draftkings", "fanduel", "betmgm", "bovada", "betonlineag", "hardrockbet"]
         out = {}
 
         for ev in events:
