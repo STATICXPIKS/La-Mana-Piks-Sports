@@ -393,7 +393,6 @@ class FrostEngine:
             lam_a = raw_lam_a
 
         # Simulación Monte Carlo con sobredispersión Gamma-Poisson (Binomial Negativa)
-        # Modela noches inspiradas de porteros y varianza real de la NHL (k = 14)
         rng = np.random.default_rng(abs(hash(seed_id)) % (2**32) if seed_id else None)
         disp_k = 14.0
         eff_lam_h = rng.gamma(shape=disp_k, scale=lam_h / disp_k, size=25000)
@@ -568,6 +567,20 @@ class FrostEngine:
         url = f"https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard?dates={date_yyyymmdd}"
         r = requests.get(url, timeout=8)
         events = r.json().get("events", [])
+        if not events:
+            return []
+
+        # Sella los picks de la jornada únicamente cuando faltan 4 horas o menos para el primer juego del día
+        now_utc = datetime.now(timezone.utc)
+        kickoffs = []
+        for ev in events:
+            try:
+                kickoffs.append(datetime.fromisoformat(ev["date"].replace("Z", "+00:00")))
+            except Exception:
+                pass
+        first_kickoff = min(kickoffs) if kickoffs else now_utc
+        should_lock_day = now_utc >= (first_kickoff - timedelta(hours=4))
+
         pre_events = [e for e in events if e["competitions"][0]["status"]["type"]["state"] == "pre"]
         odds_api_map = self.odds_provider.get_sport_odds_map("nhl", has_upcoming_games=len(pre_events) > 0)
 
@@ -616,10 +629,13 @@ class FrostEngine:
                         "spread_away_odds": api_q.get("spread_away_odds") or espn_fb["spread_away_odds"],
                         "over_odds": api_q.get("over_odds") or espn_fb["over_odds"],
                         "under_odds": api_q.get("under_odds") or espn_fb["under_odds"],
+                        "is_locked": should_lock_day,
                     })
                     best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
-                    self.vault.save_game("nhl", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
-                    vault_dirty = True
+
+                    if should_lock_day:
+                        self.vault.save_game("nhl", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
+                        vault_dirty = True
 
             audit_status = self._eval_outcome(best_pick, st_type, h_score, a_score, sim, h_abbr)
             out.append({
@@ -664,11 +680,9 @@ class FrostEngine:
             today = now_mx.strftime("%Y%m%d")
             tomo = (now_mx + timedelta(days=1)).strftime("%Y%m%d")
 
-            # Cargar primero quién jugó antier para evaluar B2B de ayer si hiciera falta
             self.yesterday_teams = self._get_teams_played_on_date(two_days_ago)
             yest_games = self._fetch_espn_nhl_date(yest)
 
-            # Actualizar quién jugó ayer ANTES de simular los juegos de hoy y mañana
             self.yesterday_teams = {g["home_team"] for g in yest_games} | {g["away_team"] for g in yest_games}
             today_games = self._fetch_espn_nhl_date(today)
             tomo_games = self._fetch_espn_nhl_date(tomo)
