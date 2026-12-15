@@ -56,11 +56,11 @@ def norm_nhl(abbr: str) -> str:
 class FrostEngine:
     def __init__(self):
         self.state = self._load_json(NHL_STATE_FILE, {
-            "version": "FROST-IA v2.0",
+            "version": "FROST-IA v2.1",
             "weight_poisson": 0.62,
             "weight_ml": 0.38,
             "goals_mae": 1.65,
-            "home_ice_adv": 0.22,
+            "home_ice_adv": 0.18,
             "total_mae": 1.80,
             "last_calibrated": datetime.now(timezone.utc).isoformat(),
             "calibration_log": [],
@@ -117,7 +117,7 @@ class FrostEngine:
 
                 gf_pg = gf / gp
                 ga_pg = ga / gp
-                form_factor = (l10_w - l10_l) * 0.025
+                form_factor = (l10_w - l10_l) * 0.020
                 xgf_pg = round(gf_pg * 0.96 + form_factor, 2)
                 xga_pg = round(ga_pg * 0.96 - form_factor, 2)
                 sv_pct = round(min(0.930, max(0.880, 1.0 - (ga_pg / 30.5))), 3)
@@ -186,7 +186,7 @@ class FrostEngine:
         df_games = pd.DataFrame(hist_games).drop_duplicates(subset=["game_id"]).sort_values("date")
         if len(df_games) >= 40:
             real_hia = float((df_games["home_score"] - df_games["away_score"]).mean())
-            self.state["home_ice_adv"] = round(float(np.clip(real_hia, 0.12, 0.34)), 2)
+            self.state["home_ice_adv"] = round(float(np.clip(real_hia, 0.10, 0.25)), 2)
 
         elo = {t: 1500.0 for t in NHL_TEAMS}
         curr_s = "20252026"
@@ -197,7 +197,7 @@ class FrostEngine:
                 curr_s = row["season"]
             h, a = row["home_team"], row["away_team"]
             elo_rows.append({"game_id": row["game_id"], "home_elo_pre": elo[h], "away_elo_pre": elo[a]})
-            exp_h = 1.0 / (1.0 + 10.0 ** ((elo[a] - (elo[h] + 35.0)) / 400.0))
+            exp_h = 1.0 / (1.0 + 10.0 ** ((elo[a] - (elo[h] + 30.0)) / 400.0))
             act_h = 1.0 if row["home_score"] > row["away_score"] else 0.0
             mov = math.log(abs(row["home_score"] - row["away_score"]) + 1)
             delta = 10.0 * mov * (act_h - exp_h)
@@ -282,7 +282,7 @@ class FrostEngine:
                     pos = athlete.get("position", {}).get("abbreviation", "")
                     name = athlete.get("displayName", "")
                     if status == "Out":
-                        impact = 0.22 if pos == "G" else (0.12 if pos in ["C", "LW", "RW"] else 0.08)
+                        impact = 0.25 if pos == "G" else (0.14 if pos in ["C", "LW", "RW"] else 0.08)
                         inj_map[abbr].append({"player": name, "pos": pos, "status": status, "impact_pts": impact})
             self.injuries = inj_map
         except Exception as e:
@@ -320,19 +320,21 @@ class FrostEngine:
         league_avg_g = self.league_avg_goals
         h_inj_list = self.injuries.get(home_team, [])
         a_inj_list = self.injuries.get(away_team, [])
-        h_inj_g = min(0.24, sum(x["impact_pts"] for x in h_inj_list) * 0.70)
-        a_inj_g = min(0.24, sum(x["impact_pts"] for x in a_inj_list) * 0.70)
+        h_inj_g = min(0.28, sum(x["impact_pts"] for x in h_inj_list) * 0.75)
+        a_inj_g = min(0.28, sum(x["impact_pts"] for x in a_inj_list) * 0.75)
 
-        h_b2b = -0.20 if home_team in self.yesterday_teams else 0.0
-        a_b2b = -0.20 if away_team in self.yesterday_teams else 0.0
+        # Penalización realista por Back-to-Back (fatiga y portero suplente)
+        h_b2b = -0.26 if home_team in self.yesterday_teams else 0.0
+        a_b2b = -0.26 if away_team in self.yesterday_teams else 0.0
 
-        h_special = (hs["pp_pct"] - as_["pk_pct"]) * 0.012
-        a_special = (as_["pp_pct"] - hs["pk_pct"]) * 0.012
-        h_goalie_factor = (0.905 - as_["sv_pct"]) * 12.0
-        a_goalie_factor = (0.905 - hs["sv_pct"]) * 12.0
+        # Factores secundarios suavizados para no duplicar la fuerza base ya reflejada en xGF/xGA
+        h_special = (hs["pp_pct"] - as_["pk_pct"]) * 0.008
+        a_special = (as_["pp_pct"] - hs["pk_pct"]) * 0.008
+        h_goalie_factor = (0.905 - as_["sv_pct"]) * 7.5
+        a_goalie_factor = (0.905 - hs["sv_pct"]) * 7.5
 
         lambda_home_pois = max(
-            1.4,
+            1.5,
             (hs["xgf_pg"] * as_["xga_pg"] / league_avg_g)
             + self.state["home_ice_adv"]
             + h_special
@@ -342,7 +344,7 @@ class FrostEngine:
             + goalie_adj_home,
         )
         lambda_away_pois = max(
-            1.4,
+            1.5,
             (as_["xgf_pg"] * hs["xga_pg"] / league_avg_g)
             + a_special
             + a_goalie_factor
@@ -362,8 +364,8 @@ class FrostEngine:
             }])
             ml_m = float(self.model_margin.predict(X_p)[0]) - h_inj_g + a_inj_g + h_b2b - a_b2b + goalie_adj_home - goalie_adj_away
             ml_t = float(self.model_total.predict(X_p)[0]) - (h_inj_g + a_inj_g) * 0.5 + goalie_adj_home + goalie_adj_away
-            lambda_home_ml = max(1.4, (ml_t + ml_m) / 2.0)
-            lambda_away_ml = max(1.4, (ml_t - ml_m) / 2.0)
+            lambda_home_ml = max(1.5, (ml_t + ml_m) / 2.0)
+            lambda_away_ml = max(1.5, (ml_t - ml_m) / 2.0)
         else:
             lambda_home_ml = lambda_home_pois
             lambda_away_ml = lambda_away_pois
@@ -373,10 +375,16 @@ class FrostEngine:
         raw_lam_h = (w_p * lambda_home_pois) + (w_m * lambda_home_ml)
         raw_lam_a = (w_p * lambda_away_pois) + (w_m * lambda_away_ml)
 
-        # Anclaje bayesiano del total de goles al mercado real (55% mercado / 45% modelo)
+        # Amortiguación del diferencial proyectado (0.68) para evitar sobreconfianza en NHL
+        mean_lam = (raw_lam_h + raw_lam_a) / 2.0
+        half_diff = ((raw_lam_h - raw_lam_a) / 2.0) * 0.68
+        raw_lam_h = mean_lam + half_diff
+        raw_lam_a = mean_lam - half_diff
+
+        # Anclaje bayesiano del total de goles al mercado real (58% mercado / 42% modelo)
         if market_total is not None and (raw_lam_h + raw_lam_a) > 0:
             raw_tot = raw_lam_h + raw_lam_a
-            blended_tot = 0.45 * raw_tot + 0.55 * float(market_total)
+            blended_tot = 0.42 * raw_tot + 0.58 * float(market_total)
             scale_t = blended_tot / raw_tot
             lam_h = raw_lam_h * scale_t
             lam_a = raw_lam_a * scale_t
@@ -384,12 +392,17 @@ class FrostEngine:
             lam_h = raw_lam_h
             lam_a = raw_lam_a
 
+        # Simulación Monte Carlo con sobredispersión Gamma-Poisson (Binomial Negativa)
+        # Modela noches inspiradas de porteros y varianza real de la NHL (k = 14)
         rng = np.random.default_rng(abs(hash(seed_id)) % (2**32) if seed_id else None)
-        reg_h = rng.poisson(lam=lam_h, size=25000)
-        reg_a = rng.poisson(lam=lam_a, size=25000)
+        disp_k = 14.0
+        eff_lam_h = rng.gamma(shape=disp_k, scale=lam_h / disp_k, size=25000)
+        eff_lam_a = rng.gamma(shape=disp_k, scale=lam_a / disp_k, size=25000)
+        reg_h = rng.poisson(lam=eff_lam_h)
+        reg_a = rng.poisson(lam=eff_lam_a)
 
         ties = reg_h == reg_a
-        ot_prob_h = lam_h / (lam_h + lam_a)
+        ot_prob_h = 0.5 + 0.5 * ((lam_h - lam_a) / max(lam_h + lam_a, 1.0))
         ot_home_wins = rng.random(size=25000) < ot_prob_h
         final_h = np.where(ties & ot_home_wins, reg_h + 1, reg_h)
         final_a = np.where(ties & (~ot_home_wins), reg_a + 1, reg_a)
@@ -462,7 +475,7 @@ class FrostEngine:
              "odds": sim.get("spread_away_odds"), "edge": calc_ev(sim["prob_away_pl"], sim.get("spread_away_odds"), 100.0 - pl_imp_h)},
         ]
 
-        if edge_tot >= 0.85:
+        if edge_tot >= 0.45:
             cands.extend([
                 {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Goles", "prob": sim["prob_over"],
                  "odds": sim.get("over_odds"), "edge": calc_ev(sim["prob_over"], sim.get("over_odds"), 52.38)},
@@ -470,13 +483,13 @@ class FrostEngine:
                  "odds": sim.get("under_odds"), "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38)},
             ])
 
-        # Exige cuota mínima >= 1.55 (-182) para evitar momios demasiado bajos en favoritos ML
-        viable = [c for c in cands if c["prob"] >= 54.5 and c["edge"] > 1.0 and (not c["odds"] or c["odds"] >= 1.55)]
+        # Exige cuota >= 1.56 y ventaja matemática (edge) real > 2.5% para no sobreexponer favoritos inflados
+        viable = [c for c in cands if c["prob"] >= 55.0 and c["edge"] > 2.5 and (not c["odds"] or c["odds"] >= 1.56)]
         if viable:
-            return max(viable, key=lambda x: x["prob"] * 0.65 + x["edge"] * 1.2)
-        non_cheap = [c for c in cands if not c["odds"] or c["odds"] >= 1.50]
+            return max(viable, key=lambda x: x["prob"] * 0.60 + x["edge"] * 1.4)
+        non_cheap = [c for c in cands if not c["odds"] or c["odds"] >= 1.52]
         pool = non_cheap if non_cheap else cands
-        return max(pool, key=lambda x: x["prob"])
+        return max(pool, key=lambda x: x["prob"] * 0.75 + x["edge"])
 
     def _eval_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
         if status != "post":
@@ -515,7 +528,7 @@ class FrostEngine:
                 "final_score": f"{g['home_score']}-{g['away_score']}" if g["status"] == "post" else "",
             })
 
-        high_conf_pool = [l for l in legs_all if l["prob"] >= 63.0]
+        high_conf_pool = [l for l in legs_all if l["prob"] >= 62.0]
         top3 = high_conf_pool[:3] if len(high_conf_pool) >= 3 else legs_all[: min(3, len(legs_all))]
 
         if len(high_conf_pool) >= 5:
@@ -630,15 +643,32 @@ class FrostEngine:
             self.vault.flush()
         return out
 
+    def _get_teams_played_on_date(self, date_yyyymmdd: str) -> set:
+        try:
+            url = f"https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard?dates={date_yyyymmdd}"
+            events = requests.get(url, timeout=6).json().get("events", [])
+            teams = set()
+            for ev in events:
+                for c in ev["competitions"][0]["competitors"]:
+                    teams.add(norm_nhl(c["team"]["abbreviation"]))
+            return teams
+        except Exception:
+            return set()
+
     def sync_live_schedule_and_audit(self):
         try:
             self.vault.reload()
             now_mx = datetime.now(timezone(timedelta(hours=-6)))
+            two_days_ago = (now_mx - timedelta(days=2)).strftime("%Y%m%d")
             yest = (now_mx - timedelta(days=1)).strftime("%Y%m%d")
             today = now_mx.strftime("%Y%m%d")
             tomo = (now_mx + timedelta(days=1)).strftime("%Y%m%d")
 
+            # Cargar primero quién jugó antier para evaluar B2B de ayer si hiciera falta
+            self.yesterday_teams = self._get_teams_played_on_date(two_days_ago)
             yest_games = self._fetch_espn_nhl_date(yest)
+
+            # Actualizar quién jugó ayer ANTES de simular los juegos de hoy y mañana
             self.yesterday_teams = {g["home_team"] for g in yest_games} | {g["away_team"] for g in yest_games}
             today_games = self._fetch_espn_nhl_date(today)
             tomo_games = self._fetch_espn_nhl_date(tomo)
