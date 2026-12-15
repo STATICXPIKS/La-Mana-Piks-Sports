@@ -181,7 +181,6 @@ class BlitzEngine:
             pf_l5 = float(np.mean(recent_pf[-5:])) if recent_pf else pf_season
             pa_l5 = float(np.mean(recent_pa[-5:])) if recent_pa else pa_season
 
-            # Mezcla real: 55% temporada completa + 45% forma reciente (últimos 5 juegos)
             pf_pg = 0.55 * pf_season + 0.45 * pf_l5
             pa_pg = 0.55 * pa_season + 0.45 * pa_l5
 
@@ -446,7 +445,6 @@ class BlitzEngine:
             + custom_qb_adj_home
             - custom_qb_adj_away
         )
-        # Ajuste de lesiones en total moderado (0.25x) porque los equipos suplentes también anotan
         struct_total = ((hs["pf_pg"] + as_["pa_pg"]) / 2.0) + ((as_["pf_pg"] + hs["pa_pg"]) / 2.0) + weather_total_adj - (h_inj_pts + a_inj_pts) * 0.25 + custom_qb_adj_home + custom_qb_adj_away
 
         if self.model_spread is not None and self.model_total is not None:
@@ -470,7 +468,6 @@ class BlitzEngine:
         raw_margin = (w_s * struct_margin) + (w_m * ml_margin)
         raw_total = (w_s * struct_total) + (w_m * ml_total)
 
-        # Anclaje bayesiano al mercado real (35% margen / 55% total) para evitar sesgo sistemático al Under
         if market_spread is not None:
             proj_margin = (0.65 * raw_margin) + (0.35 * (-float(market_spread)))
         else:
@@ -572,7 +569,6 @@ class BlitzEngine:
              "odds": sim.get("spread_away_odds"), "edge": calc_ev(sim["prob_away_cover"], sim.get("spread_away_odds"), 52.38)},
         ]
 
-        # Exige desviación real >= 5.0 pts respecto a la línea para recomendar Over/Under
         if abs(sim["proj_total"] - sim["market_total"]) >= 5.0:
             cands.extend([
                 {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Pts", "prob": min(73.0, sim["prob_over"]),
@@ -614,7 +610,7 @@ class BlitzEngine:
     def _build_week_parlays(self, games_list: list, week_num: int):
         if not games_list:
             return {"confiable": None, "arriesgado": None}
-        # Solo incluye juegos de fin de semana (sábado y domingo) en los parlays de NFL
+        # Solo incluye juegos de fin de semana (sábado y domingo) en los parlays semanales de NFL
         weekend_games = [g for g in games_list if self._is_weekend_game(g.get("kickoff", ""))]
         pool_games = weekend_games if weekend_games else games_list
 
@@ -686,14 +682,14 @@ class BlitzEngine:
         - Lunes (weekday == 0): 4 horas antes de su kickoff.
         """
         wd = ko_mx.weekday()
-        if wd == 6:  # Domingo -> sellar el sábado anterior a las 15:00 CDMX
+        if wd == 6:
             sat_date = (ko_mx - timedelta(days=1)).date()
             lock_dt = datetime(sat_date.year, sat_date.month, sat_date.day, 15, 0, tzinfo=ko_mx.tzinfo)
             return now_mx >= lock_dt
-        elif wd == 5:  # Sábado -> sellar 4 horas antes del primer partido del sábado
+        elif wd == 5:
             ref_ko = sat_first_ko if sat_first_ko is not None else ko_mx
             return now_mx >= (ref_ko - timedelta(hours=4))
-        else:  # Jueves, Lunes u otro día -> 4 horas antes del inicio del juego
+        else:
             return now_mx >= (ko_mx - timedelta(hours=4))
 
     def _fetch_espn_week(self, week_num: int):
@@ -818,8 +814,19 @@ class BlitzEngine:
         try:
             self.vault.reload()
             r_curr = requests.get("https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard", timeout=8)
-            curr_week = int(r_curr.json().get("week", {}).get("number", 13))
+            curr_week = int(r_curr.json().get("week", {}).get("number", 14))
             curr_games = self._fetch_espn_week(curr_week)
+
+            # Si todos los juegos de la semana ya terminaron (ej. martes post-MNF), sella esa semana y avanza a la siguiente
+            if curr_games and all(g["status"] == "post" for g in curr_games) and curr_week < 18:
+                self.vault.save_period_snapshot("nfl", str(curr_week), {
+                    "week": curr_week,
+                    "label": "AUDITADA (FINALIZADA)",
+                    "games": curr_games,
+                    "parlays": self._build_week_parlays(curr_games, curr_week),
+                })
+                curr_week += 1
+                curr_games = self._fetch_espn_week(curr_week)
 
             self.upcoming_predictions = [g for g in curr_games if g["status"] != "post"] or curr_games
             self.upcoming_parlays = self._build_week_parlays(self.upcoming_predictions, curr_week)
