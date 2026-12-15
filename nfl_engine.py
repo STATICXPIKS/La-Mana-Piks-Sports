@@ -4,7 +4,7 @@ import math
 import requests
 import numpy as np
 import pandas as pd
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import lightgbm as lgb
 from sklearn.metrics import mean_absolute_error
 from odds_provider import OddsProvider
@@ -602,10 +602,23 @@ class BlitzEngine:
             won = (h_score > a_score) if pick["side"] == h_abbr else (a_score > h_score)
             return "WIN" if won else "LOSS"
 
+    def _is_weekend_game(self, kickoff_iso: str) -> bool:
+        try:
+            tz_mx = timezone(timedelta(hours=-6))
+            ko_mx = datetime.fromisoformat(kickoff_iso.replace("Z", "+00:00")).astimezone(tz_mx)
+            # 5 = Sábado, 6 = Domingo
+            return ko_mx.weekday() in (5, 6)
+        except Exception:
+            return True
+
     def _build_week_parlays(self, games_list: list, week_num: int):
         if not games_list:
             return {"confiable": None, "arriesgado": None}
-        ordered = sorted(games_list, key=lambda x: x["best_pick"]["prob"], reverse=True)
+        # Solo incluye juegos de fin de semana (sábado y domingo) en los parlays de NFL
+        weekend_games = [g for g in games_list if self._is_weekend_game(g.get("kickoff", ""))]
+        pool_games = weekend_games if weekend_games else games_list
+
+        ordered = sorted(pool_games, key=lambda x: x["best_pick"]["prob"], reverse=True)
         legs_all = []
         for g in ordered:
             bp = g["best_pick"]
@@ -664,12 +677,43 @@ class BlitzEngine:
             "legs": legs,
         }
 
+    def _should_lock_nfl_game(self, ko_mx: datetime, now_mx: datetime, sat_first_ko: datetime = None) -> bool:
+        """
+        Reglas de sellado en hora CDMX:
+        - Jueves (weekday == 3): 4 horas antes de su kickoff.
+        - Sábado (weekday == 5): 4 horas antes del primer partido del sábado.
+        - Domingo (weekday == 6): Sábado anterior a las 3:00 PM (15:00 CDMX).
+        - Lunes (weekday == 0): 4 horas antes de su kickoff.
+        """
+        wd = ko_mx.weekday()
+        if wd == 6:  # Domingo -> sellar el sábado anterior a las 15:00 CDMX
+            sat_date = (ko_mx - timedelta(days=1)).date()
+            lock_dt = datetime(sat_date.year, sat_date.month, sat_date.day, 15, 0, tzinfo=ko_mx.tzinfo)
+            return now_mx >= lock_dt
+        elif wd == 5:  # Sábado -> sellar 4 horas antes del primer partido del sábado
+            ref_ko = sat_first_ko if sat_first_ko is not None else ko_mx
+            return now_mx >= (ref_ko - timedelta(hours=4))
+        else:  # Jueves, Lunes u otro día -> 4 horas antes del inicio del juego
+            return now_mx >= (ko_mx - timedelta(hours=4))
+
     def _fetch_espn_week(self, week_num: int):
         url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=2&week={week_num}"
         r = requests.get(url, timeout=8)
         events = r.json().get("events", [])
         pre_events = [e for e in events if e["competitions"][0]["status"]["type"]["state"] == "pre"]
         odds_api_map = self.odds_provider.get_sport_odds_map("nfl", has_upcoming_games=len(pre_events) > 0)
+
+        tz_mx = timezone(timedelta(hours=-6))
+        now_mx = datetime.now(tz_mx)
+        sat_kickoffs = []
+        for ev in events:
+            try:
+                dt_mx = datetime.fromisoformat(ev["date"].replace("Z", "+00:00")).astimezone(tz_mx)
+                if dt_mx.weekday() == 5:
+                    sat_kickoffs.append(dt_mx)
+            except Exception:
+                pass
+        sat_first_ko = min(sat_kickoffs) if sat_kickoffs else None
 
         out = []
         vault_dirty = False
@@ -684,6 +728,12 @@ class BlitzEngine:
             a_abbr = norm_abbr(away_c["team"]["abbreviation"])
             h_score = int(home_c.get("score", 0))
             a_score = int(away_c.get("score", 0))
+
+            try:
+                ko_mx = datetime.fromisoformat(ev["date"].replace("Z", "+00:00")).astimezone(tz_mx)
+            except Exception:
+                ko_mx = now_mx
+            should_lock_game = self._should_lock_nfl_game(ko_mx, now_mx, sat_first_ko)
 
             locked = self.vault.get_game("nfl", gid, f"{h_abbr}_{a_abbr}")
 
@@ -734,10 +784,13 @@ class BlitzEngine:
                         "spread_away_odds": api_q.get("spread_away_odds") or espn_fb["spread_away_odds"],
                         "over_odds": api_q.get("over_odds") or espn_fb["over_odds"],
                         "under_odds": api_q.get("under_odds") or espn_fb["under_odds"],
+                        "is_locked": should_lock_game,
                     })
                     best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
-                    self.vault.save_game("nfl", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
-                    vault_dirty = True
+
+                    if should_lock_game:
+                        self.vault.save_game("nfl", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
+                        vault_dirty = True
 
             audit_status = self._eval_pick_outcome(best_pick, status_type, h_score, a_score, sim, h_abbr)
             out.append({
