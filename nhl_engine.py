@@ -323,11 +323,9 @@ class FrostEngine:
         h_inj_g = min(0.28, sum(x["impact_pts"] for x in h_inj_list) * 0.75)
         a_inj_g = min(0.28, sum(x["impact_pts"] for x in a_inj_list) * 0.75)
 
-        # Penalización realista por Back-to-Back (fatiga y portero suplente)
         h_b2b = -0.26 if home_team in self.yesterday_teams else 0.0
         a_b2b = -0.26 if away_team in self.yesterday_teams else 0.0
 
-        # Factores secundarios suavizados para no duplicar la fuerza base ya reflejada en xGF/xGA
         h_special = (hs["pp_pct"] - as_["pk_pct"]) * 0.008
         a_special = (as_["pp_pct"] - hs["pk_pct"]) * 0.008
         h_goalie_factor = (0.905 - as_["sv_pct"]) * 7.5
@@ -375,13 +373,11 @@ class FrostEngine:
         raw_lam_h = (w_p * lambda_home_pois) + (w_m * lambda_home_ml)
         raw_lam_a = (w_p * lambda_away_pois) + (w_m * lambda_away_ml)
 
-        # Amortiguación del diferencial proyectado (0.68) para evitar sobreconfianza en NHL
         mean_lam = (raw_lam_h + raw_lam_a) / 2.0
         half_diff = ((raw_lam_h - raw_lam_a) / 2.0) * 0.68
         raw_lam_h = mean_lam + half_diff
         raw_lam_a = mean_lam - half_diff
 
-        # Anclaje bayesiano del total de goles al mercado real (58% mercado / 42% modelo)
         if market_total is not None and (raw_lam_h + raw_lam_a) > 0:
             raw_tot = raw_lam_h + raw_lam_a
             blended_tot = 0.42 * raw_tot + 0.58 * float(market_total)
@@ -392,7 +388,6 @@ class FrostEngine:
             lam_h = raw_lam_h
             lam_a = raw_lam_a
 
-        # Simulación Monte Carlo con sobredispersión Gamma-Poisson (Binomial Negativa)
         rng = np.random.default_rng(abs(hash(seed_id)) % (2**32) if seed_id else None)
         disp_k = 14.0
         eff_lam_h = rng.gamma(shape=disp_k, scale=lam_h / disp_k, size=25000)
@@ -422,6 +417,10 @@ class FrostEngine:
         prob_over = float(np.mean(totals > line_tot))
         prob_under = float(np.mean(totals < line_tot))
 
+        # Probabilidades en líneas alternativas (bajar Over 6.5 -> Over 5.5, o subir Under 5.5 -> Under 6.5)
+        prob_over_55 = float(np.mean(totals > 5.5))
+        prob_under_65 = float(np.mean(totals < 6.5))
+
         pairs = [f"{h}-{a}" for h, a in zip(final_h, final_a)]
         vc = pd.Series(pairs).value_counts().head(8)
         top_scores = [{"score": k, "pct": round((v / 25000) * 100, 2)} for k, v in vc.items()]
@@ -441,6 +440,8 @@ class FrostEngine:
             "prob_away_pl": round(prob_away_pl * 100, 2),
             "prob_over": round(prob_over * 100, 2),
             "prob_under": round(prob_under * 100, 2),
+            "prob_over_55": round(prob_over_55 * 100, 2),
+            "prob_under_65": round(prob_under_65 * 100, 2),
             "home_b2b": home_team in self.yesterday_teams,
             "away_b2b": away_team in self.yesterday_teams,
             "home_injuries_top": [f"{x['player']} ({x['pos']})" for x in h_inj_list[:3]],
@@ -453,7 +454,8 @@ class FrostEngine:
     def _select_best_pick(self, sim: dict, away: str, home: str):
         pl_h = sim["market_puckline"]
         pl_a = -pl_h
-        edge_tot = abs(sim["proj_total"] - sim["market_total"])
+        mkt_tot = sim["market_total"]
+        edge_tot = abs(sim["proj_total"] - mkt_tot)
 
         def calc_ev(prob_pct, dec_odds, fallback_imp):
             if dec_odds and dec_odds > 1.01:
@@ -474,15 +476,42 @@ class FrostEngine:
              "odds": sim.get("spread_away_odds"), "edge": calc_ev(sim["prob_away_pl"], sim.get("spread_away_odds"), 100.0 - pl_imp_h)},
         ]
 
+        # Totales principales cuando hay desviación >= 0.45 goles
         if edge_tot >= 0.45:
             cands.extend([
-                {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Goles", "prob": sim["prob_over"],
+                {"market": "TOTAL", "side": "OVER", "line": mkt_tot, "label": f"Over {mkt_tot} Goles", "prob": sim["prob_over"],
                  "odds": sim.get("over_odds"), "edge": calc_ev(sim["prob_over"], sim.get("over_odds"), 52.38)},
-                {"market": "TOTAL", "side": "UNDER", "label": f"Under {sim['market_total']} Goles", "prob": sim["prob_under"],
+                {"market": "TOTAL", "side": "UNDER", "line": mkt_tot, "label": f"Under {mkt_tot} Goles", "prob": sim["prob_under"],
                  "odds": sim.get("under_odds"), "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38)},
             ])
 
-        # Exige cuota >= 1.56 y ventaja matemática (edge) real > 2.5% para no sobreexponer favoritos inflados
+        # Totales alternativos (5.5 / 6.5): entran como candidato oficial solo si prob >= 59% y cuota >= 1.56
+        if mkt_tot >= 6.5 and sim.get("prob_over_55", 0) >= 59.0:
+            base_ov = sim.get("over_odds") or 1.91
+            alt_ov_odds = round(max(1.56, min(1.75, base_ov - 0.30)), 2)
+            cands.append({
+                "market": "TOTAL",
+                "side": "OVER",
+                "line": 5.5,
+                "label": "Over 5.5 Goles (Alt)",
+                "prob": sim["prob_over_55"],
+                "odds": alt_ov_odds,
+                "edge": calc_ev(sim["prob_over_55"], alt_ov_odds, 59.5),
+            })
+        elif mkt_tot <= 5.5 and sim.get("prob_under_65", 0) >= 59.0:
+            base_un = sim.get("under_odds") or 1.91
+            alt_un_odds = round(max(1.56, min(1.75, base_un - 0.30)), 2)
+            cands.append({
+                "market": "TOTAL",
+                "side": "UNDER",
+                "line": 6.5,
+                "label": "Under 6.5 Goles (Alt)",
+                "prob": sim["prob_under_65"],
+                "odds": alt_un_odds,
+                "edge": calc_ev(sim["prob_under_65"], alt_un_odds, 59.5),
+            })
+
+        # Exige cuota >= 1.56 y edge > 2.5%; si el Total Alt (>=59%) supera en valor a ML y PL, gana el Pick Principal
         viable = [c for c in cands if c["prob"] >= 55.0 and c["edge"] > 2.5 and (not c["odds"] or c["odds"] >= 1.56)]
         if viable:
             return max(viable, key=lambda x: x["prob"] * 0.60 + x["edge"] * 1.4)
@@ -500,7 +529,8 @@ class FrostEngine:
             return "WIN" if res > 0 else ("PUSH" if res == 0 else "LOSS")
         elif pick["market"] == "TOTAL":
             tot = h_score + a_score
-            diff = (tot - sim["market_total"]) if pick["side"] == "OVER" else (sim["market_total"] - tot)
+            line_tot = float(pick.get("line", sim["market_total"]))
+            diff = (tot - line_tot) if pick["side"] == "OVER" else (line_tot - tot)
             return "WIN" if diff > 0 else ("PUSH" if diff == 0 else "LOSS")
         else:
             won = (h_score > a_score) if pick["side"] == h_abbr else (a_score > h_score)
@@ -527,7 +557,7 @@ class FrostEngine:
                 "final_score": f"{g['home_score']}-{g['away_score']}" if g["status"] == "post" else "",
             })
 
-        high_conf_pool = [l for l in legs_all if l["prob"] >= 62.0]
+        high_conf_pool = [l for l in legs_all if l["prob"] >= 63.0]
         top3 = high_conf_pool[:3] if len(high_conf_pool) >= 3 else legs_all[: min(3, len(legs_all))]
 
         if len(high_conf_pool) >= 5:
@@ -570,7 +600,6 @@ class FrostEngine:
         if not events:
             return []
 
-        # Sella los picks de la jornada únicamente cuando faltan 4 horas o menos para el primer juego del día
         now_utc = datetime.now(timezone.utc)
         kickoffs = []
         for ev in events:
