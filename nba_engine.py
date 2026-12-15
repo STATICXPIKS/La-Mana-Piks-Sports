@@ -686,6 +686,20 @@ class DunkEngine:
         url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={date_yyyymmdd}"
         r = requests.get(url, timeout=8)
         events = r.json().get("events", [])
+        if not events:
+            return []
+
+        # Sella los picks de la jornada únicamente cuando faltan 4 horas o menos para el primer juego del día
+        now_utc = datetime.now(timezone.utc)
+        kickoffs = []
+        for ev in events:
+            try:
+                kickoffs.append(datetime.fromisoformat(ev["date"].replace("Z", "+00:00")))
+            except Exception:
+                pass
+        first_kickoff = min(kickoffs) if kickoffs else now_utc
+        should_lock_day = now_utc >= (first_kickoff - timedelta(hours=4))
+
         pre_events = [e for e in events if e["competitions"][0]["status"]["type"]["state"] == "pre"]
         odds_api_map = self.odds_provider.get_sport_odds_map("nba", has_upcoming_games=len(pre_events) > 0)
 
@@ -749,10 +763,13 @@ class DunkEngine:
                         "spread_away_odds": api_q.get("spread_away_odds") or espn_fb["spread_away_odds"],
                         "over_odds": api_q.get("over_odds") or espn_fb["over_odds"],
                         "under_odds": api_q.get("under_odds") or espn_fb["under_odds"],
+                        "is_locked": should_lock_day,
                     })
                     best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
-                    self.vault.save_game("nba", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
-                    vault_dirty = True
+
+                    if should_lock_day:
+                        self.vault.save_game("nba", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
+                        vault_dirty = True
 
             audit_status = self._eval_outcome(best_pick, st_type, h_score, a_score, sim, h_abbr)
             out.append({
@@ -776,6 +793,16 @@ class DunkEngine:
             self.vault.flush()
         return out
 
+    def _register_schedule_dates(self, games_list: list):
+        for g in games_list:
+            d_iso = g.get("kickoff", "")[:10]
+            if not d_iso:
+                continue
+            for tm in (g.get("home_team"), g.get("away_team")):
+                if tm in self.team_recent_dates and d_iso not in self.team_recent_dates[tm]:
+                    self.team_recent_dates[tm].append(d_iso)
+                    self.team_recent_dates[tm] = sorted(self.team_recent_dates[tm])[-8:]
+
     def sync_live_schedule_and_audit(self):
         try:
             self.vault.reload()
@@ -785,7 +812,11 @@ class DunkEngine:
             tomo = (now_mx + timedelta(days=1)).strftime("%Y%m%d")
 
             yest_games = self._fetch_espn_nba_date(yest)
+            self._register_schedule_dates(yest_games)
+
             today_games = self._fetch_espn_nba_date(today)
+            self._register_schedule_dates(today_games)
+
             tomo_games = self._fetch_espn_nba_date(tomo)
             self.upcoming_games = today_games + tomo_games
 
