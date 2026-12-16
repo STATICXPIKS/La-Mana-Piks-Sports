@@ -137,13 +137,35 @@ class DunkEngine:
         except Exception as e:
             print(f"[WARN] NBA Standings: {e}")
 
+        for abbr, info in NBA_TEAMS.items():
+            if abbr not in self.team_stats:
+                self.team_stats[abbr] = {
+                    "abbr": abbr,
+                    "name": info[0],
+                    "conf": info[1],
+                    "div": info[2],
+                    "gp": 10,
+                    "record": "5-5",
+                    "wins": 5,
+                    "losses": 5,
+                    "pf_pg": 113.5,
+                    "pa_pg": 113.5,
+                    "diff": 0.0,
+                    "pace": 99.0,
+                    "ortg": 114.6,
+                    "drtg": 114.6,
+                    "net_rtg": 0.0,
+                    "elo": 1500.0,
+                    "pyth_pct": 50.0,
+                }
+
         hist_games = []
         now_mx = datetime.now(timezone(timedelta(hours=-6)))
-        for delta_days in range(70, 0, -1):
+        for delta_days in range(24, 0, -1):
             dt_str = (now_mx - timedelta(days=delta_days)).strftime("%Y%m%d")
             try:
                 url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={dt_str}"
-                res = requests.get(url, timeout=6).json()
+                res = requests.get(url, timeout=5).json()
                 for ev in res.get("events", []):
                     comp = ev["competitions"][0]
                     if comp["status"]["type"]["state"] == "post":
@@ -493,13 +515,11 @@ class DunkEngine:
         scored = sorted(games_list, key=self._score_parlay_leg, reverse=True)
         target_safe = 3 if n_games >= 3 else 2
 
-        # 1. Parlay Confiable: filtro principal prob >= 62.0% y edge >= 3.0%
         safe_games = [
             g for g in scored
             if g["best_pick"]["prob"] >= 62.0 and g["best_pick"].get("edge", 0.0) >= 3.0
         ][:target_safe]
 
-        # Respaldo controlado: prob >= 58.5% y edge >= 2.5% si no completa 2-3 piernas
         if len(safe_games) < target_safe:
             chosen_ids = {g["game_id"] for g in safe_games}
             backup_pool = [
@@ -510,14 +530,11 @@ class DunkEngine:
             ]
             safe_games.extend(backup_pool[: target_safe - len(safe_games)])
 
-        # Garantía mínima de 2 piernas si hay al menos 2 juegos disponibles
         if len(safe_games) < 2:
             chosen_ids = {g["game_id"] for g in safe_games}
             extra = [g for g in scored if g["game_id"] not in chosen_ids]
             safe_games.extend(extra[: 2 - len(safe_games)])
 
-        # 2. Parlay Arriesgado: solo si hay >= 5 juegos en la jornada
-        # Toma las piernas del Confiable y complementa con prob >= 57.0% y edge >= 2.2%
         risky_games = []
         if n_games >= 5 and len(safe_games) >= 2:
             max_risky = 5 if n_games == 5 else 7
