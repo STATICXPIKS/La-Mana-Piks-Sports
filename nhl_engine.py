@@ -148,6 +148,7 @@ class FrostEngine:
                     "sog_pg": round(28.5 + (gf_pg - 3.0) * 2.2, 1),
                     "elo": 1500.0,
                     "pyth_pct": round(pyth * 100, 1),
+                    "last5": [],
                 }
             if gp_all > 0:
                 self.league_avg_goals = round(gf_all / gp_all, 3)
@@ -191,15 +192,20 @@ class FrostEngine:
         elo = {t: 1500.0 for t in NHL_TEAMS}
         curr_s = "20252026"
         elo_rows = []
+        last5_map = {t: [] for t in NHL_TEAMS}
         for _, row in df_games.iterrows():
             if row["season"] != curr_s:
                 elo = {t: 1500.0 + 0.75 * (r - 1500.0) for t, r in elo.items()}
                 curr_s = row["season"]
             h, a = row["home_team"], row["away_team"]
+            hs_i, as_i = int(row["home_score"]), int(row["away_score"])
+            last5_map[h].append({"opp": a, "score": f"{hs_i}-{as_i}", "res": "W" if hs_i > as_i else "L"})
+            last5_map[a].append({"opp": h, "score": f"{as_i}-{hs_i}", "res": "W" if as_i > hs_i else "L"})
+
             elo_rows.append({"game_id": row["game_id"], "home_elo_pre": elo[h], "away_elo_pre": elo[a]})
             exp_h = 1.0 / (1.0 + 10.0 ** ((elo[a] - (elo[h] + 30.0)) / 400.0))
-            act_h = 1.0 if row["home_score"] > row["away_score"] else 0.0
-            mov = math.log(abs(row["home_score"] - row["away_score"]) + 1)
+            act_h = 1.0 if hs_i > as_i else 0.0
+            mov = math.log(abs(hs_i - as_i) + 1)
             delta = 10.0 * mov * (act_h - exp_h)
             elo[h] += delta
             elo[a] -= delta
@@ -208,6 +214,7 @@ class FrostEngine:
         for t, r in elo.items():
             if t in self.team_stats:
                 self.team_stats[t]["elo"] = round(r, 1)
+                self.team_stats[t]["last5"] = last5_map[t][-5:]
 
         return df_games.merge(pd.DataFrame(elo_rows), on="game_id", how="left")
 
@@ -445,6 +452,8 @@ class FrostEngine:
             "away_b2b": away_team in self.yesterday_teams,
             "home_injuries_top": [f"{x['player']} ({x['pos']})" for x in h_inj_list[:3]],
             "away_injuries_top": [f"{x['player']} ({x['pos']})" for x in a_inj_list[:3]],
+            "home_last5": hs.get("last5", []),
+            "away_last5": as_.get("last5", []),
             "top_scores": top_scores,
             "edge_goals": round(abs((lam_h - lam_a) - (-line_pl)), 2),
             "edge_total": round(abs(float(np.mean(totals)) - line_tot), 2),
@@ -559,13 +568,11 @@ class FrostEngine:
         scored = sorted(games_list, key=self._score_parlay_leg, reverse=True)
         target_safe = 3 if n_games >= 3 else 2
 
-        # 1. Parlay Confiable: filtro principal prob >= 62.0% y edge >= 3.0%
         safe_games = [
             g for g in scored
             if g["best_pick"]["prob"] >= 62.0 and g["best_pick"].get("edge", 0.0) >= 3.0
         ][:target_safe]
 
-        # Respaldo controlado: prob >= 58.5% y edge >= 2.5% si no completa 2-3 piernas
         if len(safe_games) < target_safe:
             chosen_ids = {g["game_id"] for g in safe_games}
             backup_pool = [
@@ -576,14 +583,11 @@ class FrostEngine:
             ]
             safe_games.extend(backup_pool[: target_safe - len(safe_games)])
 
-        # Garantía mínima de 2 piernas si hay al menos 2 juegos disponibles
         if len(safe_games) < 2:
             chosen_ids = {g["game_id"] for g in safe_games}
             extra = [g for g in scored if g["game_id"] not in chosen_ids]
             safe_games.extend(extra[: 2 - len(safe_games)])
 
-        # 2. Parlay Arriesgado: solo si hay >= 5 juegos en la jornada
-        # Toma las piernas del Confiable y complementa con prob >= 57.0% y edge >= 2.2%
         risky_games = []
         if n_games >= 5 and len(safe_games) >= 2:
             max_risky = 5 if n_games == 5 else 7
@@ -717,6 +721,9 @@ class FrostEngine:
                     if should_lock_day:
                         self.vault.save_game("nhl", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
                         vault_dirty = True
+
+            sim["home_last5"] = self.team_stats.get(h_abbr, {}).get("last5", sim.get("home_last5", []))
+            sim["away_last5"] = self.team_stats.get(a_abbr, {}).get("last5", sim.get("away_last5", []))
 
             audit_status = self._eval_outcome(best_pick, st_type, h_score, a_score, sim, h_abbr)
             out.append({
