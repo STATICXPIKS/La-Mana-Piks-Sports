@@ -1,6 +1,7 @@
 import os
 import json
 import math
+import hashlib
 import requests
 import numpy as np
 import pandas as pd
@@ -53,6 +54,19 @@ ESPN_NBA_SLUGS = {
 def norm_nba(abbr: str) -> str:
     mapping = {"GS": "GSW", "NO": "NOP", "NY": "NYK", "SA": "SAS", "UTAH": "UTA", "WSH": "WAS"}
     return mapping.get(str(abbr).upper(), str(abbr).upper())
+
+
+def build_lock_seal(game_id: str, pick_label: str, prob: float) -> dict:
+    tz_mx = timezone(timedelta(hours=-6))
+    now_mx = datetime.now(tz_mx)
+    time_str = now_mx.strftime("%d %b · %I:%M %p CDMX").upper()
+    raw = f"{game_id}|{pick_label}|{prob}|{now_mx.strftime('%Y-%m-%d')}"
+    short_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:6].upper()
+    return {
+        "locked_at": time_str,
+        "locked_iso": now_mx.isoformat(),
+        "lock_hash": short_hash,
+    }
 
 
 class DunkEngine:
@@ -301,25 +315,87 @@ class DunkEngine:
             self.state["calibration_log"] = self.state["calibration_log"][-15:]
             self._save_state()
 
+    def _is_chronic_injury(self, item: dict, threshold_days: int = 14) -> bool:
+        date_str = item.get("date") or item.get("details", {}).get("returnDate")
+        if not date_str or not item.get("date"):
+            return False
+        try:
+            inj_dt = datetime.fromisoformat(str(item["date"]).replace("Z", "+00:00"))
+            days_out = (datetime.now(timezone.utc) - inj_dt).days
+            return days_out > threshold_days
+        except Exception:
+            return False
+
+    def _parse_nba_injury(self, item: dict) -> dict | None:
+        status = str(item.get("status", "Day-To-Day"))
+        status_low = status.lower()
+        if any(k in status_low for k in ["out", "suspension"]):
+            impact = 2.6
+        elif "doubtful" in status_low:
+            impact = 1.5
+        elif any(k in status_low for k in ["day-to-day", "questionable", "probable"]):
+            impact = 0.55
+        else:
+            return None
+
+        chronic = self._is_chronic_injury(item, threshold_days=14)
+        if chronic:
+            impact = round(impact * 0.20, 2)
+
+        athlete = item.get("athlete", {})
+        pos = athlete.get("position", {}).get("abbreviation", "") if isinstance(athlete.get("position"), dict) else ""
+        name = athlete.get("displayName") or athlete.get("fullName") or ""
+        if not name:
+            return None
+        return {
+            "player": name,
+            "pos": pos,
+            "status": status,
+            "chronic": chronic,
+            "impact_pts": impact,
+        }
+
     def fetch_injuries_and_news(self):
+        inj_map = {t: [] for t in NBA_TEAMS}
+        name_to_abbr = {v[0].lower(): k for k, v in NBA_TEAMS.items()}
+
         try:
             r = self.http.get("https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries", timeout=8)
-            inj_map = {t: [] for t in NBA_TEAMS}
             for block in r.json().get("injuries", []):
-                abbr = norm_nba(block.get("team", {}).get("abbreviation", ""))
-                if abbr not in inj_map:
-                    continue
+                raw_abbr = block.get("team", {}).get("abbreviation", "") or block.get("abbreviation", "")
+                if not raw_abbr:
+                    t_name = str(block.get("displayName", "") or block.get("team", {}).get("displayName", "")).lower()
+                    raw_abbr = name_to_abbr.get(t_name, "")
+                abbr = norm_nba(raw_abbr)
                 for item in block.get("injuries", []):
-                    status = item.get("status", "Day-To-Day")
-                    athlete = item.get("athlete", {})
-                    pos = athlete.get("position", {}).get("abbreviation", "")
-                    name = athlete.get("displayName", "")
-                    if status in ["Out", "Doubtful"]:
-                        impact = 2.6 if status == "Out" else 1.4
-                        inj_map[abbr].append({"player": name, "pos": pos, "status": status, "impact_pts": impact})
-            self.injuries = inj_map
+                    item_abbr = abbr or norm_nba(item.get("athlete", {}).get("team", {}).get("abbreviation", ""))
+                    if item_abbr not in inj_map:
+                        continue
+                    parsed = self._parse_nba_injury(item)
+                    if parsed:
+                        inj_map[item_abbr].append(parsed)
         except Exception as e:
-            print(f"[WARN] NBA Injuries: {e}")
+            print(f"[WARN] NBA Injuries Global: {e}")
+
+        for abbr in NBA_TEAMS:
+            if inj_map[abbr]:
+                inj_map[abbr].sort(key=lambda x: x["impact_pts"], reverse=True)
+                continue
+            slug = ESPN_NBA_SLUGS.get(abbr, abbr.lower())
+            try:
+                r_tm = self.http.get(f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{slug}/roster", timeout=6)
+                for ath in r_tm.json().get("athletes", []):
+                    for inj in ath.get("injuries", []):
+                        inj_copy = dict(inj)
+                        inj_copy["athlete"] = ath
+                        parsed = self._parse_nba_injury(inj_copy)
+                        if parsed:
+                            inj_map[abbr].append(parsed)
+                inj_map[abbr].sort(key=lambda x: x["impact_pts"], reverse=True)
+            except Exception:
+                pass
+
+        self.injuries = inj_map
 
         try:
             r_news = self.http.get("https://site.api.espn.com/apis/site/v2/sports/basketball/nba/news?lang=es", timeout=8)
@@ -453,8 +529,14 @@ class DunkEngine:
             "away_b2b": away_team in self.yesterday_teams,
             "home_injury_pts": round(h_inj_pts, 1),
             "away_injury_pts": round(a_inj_pts, 1),
-            "home_injuries_top": [f"{x['player']} ({x['pos']})" for x in h_inj_list[:3]],
-            "away_injuries_top": [f"{x['player']} ({x['pos']})" for x in a_inj_list[:3]],
+            "home_injuries_top": [
+                f"{x['player']} ({x['pos']} · {x['status']}{' · Crónica' if x.get('chronic') else ''})"
+                for x in h_inj_list[:5]
+            ],
+            "away_injuries_top": [
+                f"{x['player']} ({x['pos']} · {x['status']}{' · Crónica' if x.get('chronic') else ''})"
+                for x in a_inj_list[:5]
+            ],
             "home_last5": hs.get("last5", []),
             "away_last5": as_.get("last5", []),
             "top_scores": top_scores,
@@ -662,16 +744,23 @@ class DunkEngine:
                 if locked:
                     sim = locked["simulation"]
                     best_pick = locked["best_pick"]
+                    if not sim.get("lock_hash"):
+                        seal = build_lock_seal(gid, best_pick["label"], best_pick["prob"])
+                        sim.update({"is_locked": True, **seal})
                 else:
                     sim = self.simulate_matchup(a_abbr, h_abbr, neutral_site=neutral, seed_id=gid)
                     if not sim:
                         continue
-                    sim["odds_source"] = "Modelo NBA (Reconstruido)"
                     best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
+                    seal = build_lock_seal(gid, best_pick["label"], best_pick["prob"])
+                    sim.update({"odds_source": "Modelo NBA (Reconstruido)", "is_locked": True, **seal})
             else:
                 if locked and "Reconstruido" not in locked.get("simulation", {}).get("odds_source", ""):
                     sim = locked["simulation"]
                     best_pick = locked["best_pick"]
+                    if not sim.get("lock_hash"):
+                        seal = build_lock_seal(gid, best_pick["label"], best_pick["prob"])
+                        sim.update({"is_locked": True, **seal})
                 else:
                     espn_fb = OddsProvider.extract_espn_fallback(comp, "nba")
                     api_q = odds_api_map.get(f"{a_abbr}_{h_abbr}", {})
@@ -696,6 +785,8 @@ class DunkEngine:
                     best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
 
                     if should_lock_day:
+                        seal = build_lock_seal(gid, best_pick["label"], best_pick["prob"])
+                        sim.update(seal)
                         self.vault.save_game("nba", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
                         vault_dirty = True
 
