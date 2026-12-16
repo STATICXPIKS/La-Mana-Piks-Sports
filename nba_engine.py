@@ -752,6 +752,16 @@ class DunkEngine:
             self.yesterday_teams = {g["home_team"] for g in yest_games} | {g["away_team"] for g in yest_games}
             today_games = self._fetch_espn_nba_date(today)
             tomo_games = self._fetch_espn_nba_date(tomo)
+
+            today_by_id = {g["game_id"]: g for g in today_games}
+            reconciled_yest = []
+            for yg in yest_games:
+                if yg.get("status") != "post" and yg["game_id"] in today_by_id:
+                    reconciled_yest.append(today_by_id[yg["game_id"]])
+                else:
+                    reconciled_yest.append(yg)
+            yest_games = reconciled_yest
+
             self.upcoming_games = today_games + tomo_games
             print(f"[DUNK-IA] Cartelera sincronizada -> Ayer: {len(yest_games)}, Hoy: {len(today_games)}, Mañana: {len(tomo_games)}")
 
@@ -768,7 +778,7 @@ class DunkEngine:
             existing_yest = saved_days.get(yest, {})
             has_pending_yest = any(g.get("status") != "post" for g in existing_yest.get("games", []))
 
-            if yest_games and (not existing_yest or has_pending_yest or all(g["status"] == "post" for g in yest_games)):
+            if yest_games and (not existing_yest or has_pending_yest):
                 self.vault.save_period_snapshot("nba", yest, {
                     "date_key": yest,
                     "label": yest_lbl,
