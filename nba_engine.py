@@ -45,6 +45,10 @@ NBA_TEAMS = {
     "WAS": ("Washington Wizards", "Eastern", "Southeast"),
 }
 
+ESPN_NBA_SLUGS = {
+    "GSW": "gs", "NOP": "no", "NYK": "ny", "SAS": "sa", "UTA": "utah", "WAS": "wsh"
+}
+
 
 def norm_nba(abbr: str) -> str:
     mapping = {"GS": "GSW", "NO": "NOP", "NY": "NYK", "SA": "SAS", "UTAH": "UTA", "WSH": "WAS"}
@@ -64,6 +68,11 @@ class DunkEngine:
             "total_mae": 11.2,
             "last_calibrated": datetime.now(timezone.utc).isoformat(),
             "calibration_log": [],
+        })
+        self.http = requests.Session()
+        self.http.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "application/json",
         })
         self.vault = SeasonVault()
         self.odds_provider = OddsProvider()
@@ -95,7 +104,7 @@ class DunkEngine:
     def fetch_nba_standings_and_history(self):
         print("[DUNK-IA] Sincronizando estadísticas reales NBA 2025-26 y 2026-27...")
         try:
-            r = requests.get("https://site.api.espn.com/apis/v2/sports/basketball/nba/standings", timeout=10)
+            r = self.http.get("https://site.api.espn.com/apis/v2/sports/basketball/nba/standings", timeout=10)
             for child in r.json().get("children", []):
                 for entry in child.get("standings", {}).get("entries", []):
                     abbr = norm_nba(entry.get("team", {}).get("abbreviation", ""))
@@ -149,32 +158,43 @@ class DunkEngine:
                 }
 
         hist_games = []
-        now_mx = datetime.now(timezone(timedelta(hours=-6)))
-        for delta_days in range(24, 0, -1):
-            dt_str = (now_mx - timedelta(days=delta_days)).strftime("%Y%m%d")
+        # Descargar calendario jugado por equipo (1 sola llamada por equipo, rápido y sin bloqueos)
+        for abbr in NBA_TEAMS:
+            slug = ESPN_NBA_SLUGS.get(abbr, abbr.lower())
             try:
-                url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={dt_str}"
-                res = requests.get(url, timeout=5).json()
+                url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{slug}/schedule"
+                res = self.http.get(url, timeout=8).json()
                 for ev in res.get("events", []):
-                    comp = ev["competitions"][0]
-                    if comp["status"]["type"]["state"] == "post":
-                        home_c = next(c for c in comp["competitors"] if c["homeAway"] == "home")
-                        away_c = next(c for c in comp["competitors"] if c["homeAway"] == "away")
-                        h = norm_nba(home_c["team"]["abbreviation"])
-                        a = norm_nba(away_c["team"]["abbreviation"])
-                        if h in NBA_TEAMS and a in NBA_TEAMS:
-                            hist_games.append({
-                                "game_id": str(ev["id"]),
-                                "date": dt_str,
-                                "home_team": h,
-                                "away_team": a,
-                                "home_score": int(home_c.get("score", 0)),
-                                "away_score": int(away_c.get("score", 0)),
-                                "neutral": 1 if comp.get("neutralSite") else 0,
-                            })
+                    comp = ev.get("competitions", [{}])[0]
+                    if comp.get("status", {}).get("type", {}).get("state") != "post":
+                        continue
+                    comps = comp.get("competitors", [])
+                    if len(comps) < 2:
+                        continue
+                    home_c = next((c for c in comps if c.get("homeAway") == "home"), None)
+                    away_c = next((c for c in comps if c.get("homeAway") == "away"), None)
+                    if not home_c or not away_c:
+                        continue
+                    h = norm_nba(home_c.get("team", {}).get("abbreviation", ""))
+                    a = norm_nba(away_c.get("team", {}).get("abbreviation", ""))
+                    h_sc_raw = home_c.get("score", {})
+                    a_sc_raw = away_c.get("score", {})
+                    h_sc = int(h_sc_raw.get("value", 0) if isinstance(h_sc_raw, dict) else (h_sc_raw or 0))
+                    a_sc = int(a_sc_raw.get("value", 0) if isinstance(a_sc_raw, dict) else (a_sc_raw or 0))
+                    if h in NBA_TEAMS and a in NBA_TEAMS and (h_sc > 0 or a_sc > 0):
+                        hist_games.append({
+                            "game_id": str(ev["id"]),
+                            "date": str(ev.get("date", ""))[:10],
+                            "home_team": h,
+                            "away_team": a,
+                            "home_score": h_sc,
+                            "away_score": a_sc,
+                            "neutral": 1 if comp.get("neutralSite") else 0,
+                        })
             except Exception:
                 continue
 
+        print(f"[DUNK-IA] Juegos históricos NBA cargados: {len(hist_games)}")
         if not hist_games:
             return pd.DataFrame()
 
@@ -279,7 +299,7 @@ class DunkEngine:
 
     def fetch_injuries_and_news(self):
         try:
-            r = requests.get("https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries", timeout=8)
+            r = self.http.get("https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries", timeout=8)
             inj_map = {t: [] for t in NBA_TEAMS}
             for block in r.json().get("injuries", []):
                 abbr = norm_nba(block.get("team", {}).get("abbreviation", ""))
@@ -298,7 +318,7 @@ class DunkEngine:
             print(f"[WARN] NBA Injuries: {e}")
 
         try:
-            r_news = requests.get("https://site.api.espn.com/apis/site/v2/sports/basketball/nba/news?lang=es", timeout=8)
+            r_news = self.http.get("https://site.api.espn.com/apis/site/v2/sports/basketball/nba/news?lang=es", timeout=8)
             self.news = [
                 {
                     "headline": a.get("headline"),
@@ -595,7 +615,7 @@ class DunkEngine:
 
     def _fetch_espn_nba_date(self, date_yyyymmdd: str):
         url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={date_yyyymmdd}"
-        r = requests.get(url, timeout=8)
+        r = self.http.get(url, timeout=10)
         events = r.json().get("events", [])
         if not events:
             return []
@@ -624,8 +644,8 @@ class DunkEngine:
             away_c = next(c for c in comp["competitors"] if c["homeAway"] == "away")
             h_abbr = norm_nba(home_c["team"]["abbreviation"])
             a_abbr = norm_nba(away_c["team"]["abbreviation"])
-            h_score = int(home_c.get("score", 0))
-            a_score = int(away_c.get("score", 0))
+            h_score = int(home_c.get("score", 0) or 0)
+            a_score = int(away_c.get("score", 0) or 0)
             neutral = bool(comp.get("neutralSite", False))
             notes = comp.get("notes", [])
             comp_label = notes[0].get("headline", "NBA REGULAR") if notes else "NBA REGULAR"
@@ -639,7 +659,11 @@ class DunkEngine:
                     sim = locked["simulation"]
                     best_pick = locked["best_pick"]
                 else:
-                    continue
+                    sim = self.simulate_matchup(a_abbr, h_abbr, neutral_site=neutral, seed_id=gid)
+                    if not sim:
+                        continue
+                    sim["odds_source"] = "Modelo NBA (Reconstruido)"
+                    best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
             else:
                 if locked and "Reconstruido" not in locked.get("simulation", {}).get("odds_source", ""):
                     sim = locked["simulation"]
@@ -700,7 +724,7 @@ class DunkEngine:
     def _get_teams_played_on_date(self, date_yyyymmdd: str) -> set:
         try:
             url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={date_yyyymmdd}"
-            events = requests.get(url, timeout=6).json().get("events", [])
+            events = self.http.get(url, timeout=6).json().get("events", [])
             teams = set()
             for ev in events:
                 for c in ev["competitions"][0]["competitors"]:
@@ -725,6 +749,7 @@ class DunkEngine:
             today_games = self._fetch_espn_nba_date(today)
             tomo_games = self._fetch_espn_nba_date(tomo)
             self.upcoming_games = today_games + tomo_games
+            print(f"[DUNK-IA] Cartelera sincronizada -> Ayer: {len(yest_games)}, Hoy: {len(today_games)}, Mañana: {len(tomo_games)}")
 
             today_lbl = now_mx.strftime("%d %b").upper()
             tomo_lbl = (now_mx + timedelta(days=1)).strftime("%d %b").upper()
@@ -769,7 +794,9 @@ class DunkEngine:
 
             self.audit_days = past_blocks + active_blocks
         except Exception as e:
+            import traceback
             print(f"[WARN] NBA Schedule Sync: {e}")
+            traceback.print_exc()
 
     def run_full_pipeline(self):
         hist = self.fetch_nba_standings_and_history()
