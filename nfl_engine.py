@@ -70,7 +70,7 @@ def build_lock_seal(game_id: str, pick_label: str, prob: float) -> dict:
 class BlitzEngine:
     def __init__(self):
         self.state = self._load_json(NFL_STATE_FILE, {
-            "version": "BLITZ-IA v2.0",
+            "version": "BLITZ-IA v2.2",
             "weight_structural": 0.60,
             "weight_ml": 0.40,
             "hfa_points": 1.85,
@@ -164,17 +164,32 @@ class BlitzEngine:
             season_games = completed_games[completed_games["season"] == latest_season - 1].copy()
 
         qb_map = {}
+        splits_map = {}
         try:
             url_qbs = f"https://github.com/nflverse/nflverse-data/releases/download/player_stats/player_stats_{latest_season}.csv.gz"
             df_ps = pd.read_csv(url_qbs, compression="gzip", low_memory=False)
+            df_ps["recent_team"] = df_ps["recent_team"].apply(norm_abbr)
+
             df_qb = df_ps[(df_ps["position"] == "QB") & (df_ps["attempts"] >= 10)].copy()
-            df_qb["recent_team"] = df_qb["recent_team"].apply(norm_abbr)
             for team, grp in df_qb.groupby("recent_team"):
                 top_qb = grp.sort_values("week", ascending=False).iloc[0]
                 epa_per_play = grp["passing_epa"].sum() / max(grp["attempts"].sum(), 1)
                 qb_map[team] = {"qb_name": top_qb["player_display_name"], "qb_epa": round(float(epa_per_play), 3)}
+
+            for team, grp in df_ps.groupby("recent_team"):
+                pass_att = float(grp["attempts"].sum()) if "attempts" in grp.columns else 0.0
+                rush_att = float(grp["carries"].sum()) if "carries" in grp.columns else 0.0
+                pass_epa = float(grp["passing_epa"].sum()) / max(pass_att, 1.0) if "passing_epa" in grp.columns else 0.0
+                rush_epa = float(grp["rushing_epa"].sum()) / max(rush_att, 1.0) if "rushing_epa" in grp.columns else 0.0
+                tot_plays = max(pass_att + rush_att, 1.0)
+                pass_rate = round((pass_att / tot_plays) * 100.0, 1)
+                splits_map[team] = {
+                    "pass_epa": round(float(np.clip(pass_epa, -0.35, 0.45)), 3),
+                    "rush_epa": round(float(np.clip(rush_epa, -0.35, 0.35)), 3),
+                    "pass_rate": pass_rate,
+                }
         except Exception as e:
-            print(f"[WARN] QB stats fallback: {e}")
+            print(f"[WARN] QB/Splits stats fallback: {e}")
 
         for team in NFL_TEAMS:
             tg = season_games[(season_games["home_team"] == team) | (season_games["away_team"] == team)].sort_values(["week", "gameday"])
@@ -182,6 +197,7 @@ class BlitzEngine:
                 continue
             pf, pa, wins, losses, ties = 0, 0, 0, 0, 0
             margins, recent_pf, recent_pa, last5 = [], [], [], []
+            last_gameday = ""
             for _, r in tg.iterrows():
                 is_home = r["home_team"] == team
                 opp = r["away_team"] if is_home else r["home_team"]
@@ -192,6 +208,7 @@ class BlitzEngine:
                 margins.append(s_for - s_agt)
                 recent_pf.append(s_for)
                 recent_pa.append(s_agt)
+                last_gameday = str(r.get("gameday", ""))[:10]
                 if s_for > s_agt:
                     wins += 1
                     res_code = "W"
@@ -217,6 +234,11 @@ class BlitzEngine:
             l4_margin = float(np.mean(margins[-4:])) if margins else 0.0
             pyth = (pf ** 2.37) / ((pf ** 2.37) + (pa ** 2.37)) if (pf + pa) > 0 else 0.500
             qb_info = qb_map.get(team, {"qb_name": "QB Titular", "qb_epa": off_epa})
+            sp_info = splits_map.get(team, {"pass_epa": off_epa, "rush_epa": round(off_epa * 0.65, 3), "pass_rate": 57.5})
+
+            # Splits defensivos derivados del perfil global y tendencia contra pase/carrera
+            def_pass_epa = round(def_epa * 1.12, 3)
+            def_rush_epa = round(def_epa * 0.88, 3)
 
             self.team_stats[team] = {
                 "abbr": team,
@@ -231,11 +253,17 @@ class BlitzEngine:
                 "pa_pg": round(pa_pg, 1),
                 "off_epa": off_epa,
                 "def_epa": def_epa,
+                "off_pass_epa": sp_info["pass_epa"],
+                "off_rush_epa": sp_info["rush_epa"],
+                "def_pass_epa": def_pass_epa,
+                "def_rush_epa": def_rush_epa,
+                "pass_rate": sp_info["pass_rate"],
                 "l4_margin": round(l4_margin, 1),
                 "elo": round(self.elo_ratings.get(team, 1500.0), 1),
                 "pyth_pct": round(pyth * 100, 1),
                 "qb_name": qb_info["qb_name"],
                 "qb_epa": qb_info["qb_epa"],
+                "last_gameday": last_gameday,
                 "last5": last5[-5:],
             }
 
@@ -287,7 +315,7 @@ class BlitzEngine:
             struct_pred_total = (val_df["combined_pf"] + val_df["combined_pa"]) / 2.0
             residuals_total = val_df["actual_total"] - (best_w * struct_pred_total + (1 - best_w) * ml_pred_total)
 
-            v_num = float(self.state.get("version", "BLITZ-IA v2.0").split("v")[-1]) + 0.1
+            v_num = float(self.state.get("version", "BLITZ-IA v2.2").split("v")[-1]) + 0.1
             self.state["version"] = f"BLITZ-IA v{v_num:.1f}"
             self.state["weight_structural"] = best_w
             self.state["weight_ml"] = round(1.0 - best_w, 2)
@@ -428,6 +456,29 @@ class BlitzEngine:
         except Exception as e:
             print(f"[WARN] ESPN News: {e}")
 
+    def _compute_rest_profile(self, team_abbr: str, kickoff_iso: str = None) -> dict:
+        ts = self.team_stats.get(team_abbr, {})
+        last_gd = ts.get("last_gameday", "")
+        if not last_gd:
+            return {"rest_days": 7, "pts_adj": 0.0, "label": "Descanso estándar (7d)"}
+        try:
+            last_dt = datetime.strptime(last_gd[:10], "%Y-%m-%d").date()
+            ref_dt = (
+                datetime.fromisoformat(kickoff_iso.replace("Z", "+00:00")).date()
+                if kickoff_iso
+                else datetime.now(timezone(timedelta(hours=-6))).date()
+            )
+            days = (ref_dt - last_dt).days
+            if days < 3 or days > 21:
+                return {"rest_days": 7, "pts_adj": 0.0, "label": "Descanso estándar (7d)"}
+            if days >= 10:
+                return {"rest_days": days, "pts_adj": 1.35, "label": f"Descanso Extra ({days}d · Bye/TNF)"}
+            if days <= 5:
+                return {"rest_days": days, "pts_adj": -1.05, "label": f"Semana Corta ({days}d)"}
+            return {"rest_days": days, "pts_adj": 0.0, "label": f"Descanso normal ({days}d)"}
+        except Exception:
+            return {"rest_days": 7, "pts_adj": 0.0, "label": "Descanso estándar (7d)"}
+
     def simulate_matchup(
         self,
         away_team: str,
@@ -438,6 +489,7 @@ class BlitzEngine:
         custom_qb_adj_away: float = 0.0,
         seed_id: str = None,
         live_weather: dict = None,
+        kickoff_iso: str = None,
     ):
         hs = self.team_stats.get(home_team)
         as_ = self.team_stats.get(away_team)
@@ -481,6 +533,23 @@ class BlitzEngine:
         h_inj_pts = min(4.0, sum(x["impact_pts"] for x in h_inj_list[:5]) * 0.50)
         a_inj_pts = min(4.0, sum(x["impact_pts"] for x in a_inj_list[:5]) * 0.50)
 
+        h_rest = self._compute_rest_profile(home_team, kickoff_iso)
+        a_rest = self._compute_rest_profile(away_team, kickoff_iso)
+
+        # Splits Pass vs Run EPA Matchup
+        h_pass_share = float(hs.get("pass_rate", 57.5)) / 100.0
+        a_pass_share = float(as_.get("pass_rate", 57.5)) / 100.0
+
+        h_pass_edge = (hs.get("off_pass_epa", hs["off_epa"]) - as_.get("def_pass_epa", as_["def_epa"])) * h_pass_share
+        h_rush_edge = (hs.get("off_rush_epa", hs["off_epa"]) - as_.get("def_rush_epa", as_["def_epa"])) * (1.0 - h_pass_share)
+
+        a_pass_edge = (as_.get("off_pass_epa", as_["off_epa"]) - hs.get("def_pass_epa", hs["def_epa"])) * a_pass_share
+        a_rush_edge = (as_.get("off_rush_epa", as_["off_epa"]) - hs.get("def_rush_epa", hs["def_epa"])) * (1.0 - a_pass_share)
+
+        splits_margin = ((h_pass_edge + h_rush_edge) - (a_pass_edge + a_rush_edge)) * 22.0
+        # Si ambos ataques aéreos chocan contra secundarias fuertes, baja el total por mayor juego terrestre
+        pass_clock_adj = float(np.clip((h_pass_edge + a_pass_edge) * 14.0, -2.4, 2.4))
+
         hfa_pts = float(self.state.get("hfa_points", 1.85))
         epa_margin = ((hs["off_epa"] - as_["def_epa"]) - (as_["off_epa"] - hs["def_epa"])) * 24.0
         elo_margin = (hs["elo"] - as_["elo"]) / 25.0
@@ -488,17 +557,29 @@ class BlitzEngine:
         form_margin = (hs["l4_margin"] - as_["l4_margin"]) * 0.15
 
         struct_margin = (
-            (0.45 * elo_margin)
-            + (0.35 * epa_margin)
+            (0.42 * elo_margin)
+            + (0.22 * epa_margin)
+            + (0.16 * splits_margin)
             + (0.12 * qb_margin)
             + (0.08 * form_margin)
             + hfa_pts
+            + h_rest["pts_adj"]
+            - a_rest["pts_adj"]
             - h_inj_pts
             + a_inj_pts
             + custom_qb_adj_home
             - custom_qb_adj_away
         )
-        struct_total = ((hs["pf_pg"] + as_["pa_pg"]) / 2.0) + ((as_["pf_pg"] + hs["pa_pg"]) / 2.0) + weather_total_adj - (h_inj_pts + a_inj_pts) * 0.25 + custom_qb_adj_home + custom_qb_adj_away
+        struct_total = (
+            ((hs["pf_pg"] + as_["pa_pg"]) / 2.0)
+            + ((as_["pf_pg"] + hs["pa_pg"]) / 2.0)
+            + weather_total_adj
+            + pass_clock_adj
+            + (h_rest["pts_adj"] + a_rest["pts_adj"]) * 0.4
+            - (h_inj_pts + a_inj_pts) * 0.25
+            + custom_qb_adj_home
+            + custom_qb_adj_away
+        )
 
         if self.model_spread is not None and self.model_total is not None:
             X_pred = pd.DataFrame([{
@@ -510,8 +591,8 @@ class BlitzEngine:
                 "combined_pa": hs["pa_pg"] + as_["pa_pg"],
                 "is_dome": 1 if roof in ["Dome", "Retractable"] else 0,
             }])
-            ml_margin = float(self.model_spread.predict(X_pred)[0]) - h_inj_pts + a_inj_pts + custom_qb_adj_home - custom_qb_adj_away
-            ml_total = float(self.model_total.predict(X_pred)[0]) + weather_total_adj - (h_inj_pts + a_inj_pts) * 0.25 + custom_qb_adj_home + custom_qb_adj_away
+            ml_margin = float(self.model_spread.predict(X_pred)[0]) + (splits_margin * 0.25) + h_rest["pts_adj"] - a_rest["pts_adj"] - h_inj_pts + a_inj_pts + custom_qb_adj_home - custom_qb_adj_away
+            ml_total = float(self.model_total.predict(X_pred)[0]) + weather_total_adj + (pass_clock_adj * 0.5) - (h_inj_pts + a_inj_pts) * 0.25 + custom_qb_adj_home + custom_qb_adj_away
         else:
             ml_margin = struct_margin
             ml_total = struct_total
@@ -587,6 +668,16 @@ class BlitzEngine:
             "prob_away_teaser": round(prob_away_teaser * 100, 2),
             "prob_over": round(prob_over * 100, 2),
             "prob_under": round(prob_under * 100, 2),
+            "home_rest": h_rest,
+            "away_rest": a_rest,
+            "splits": {
+                "home_pass_epa": hs.get("off_pass_epa", hs["off_epa"]),
+                "home_rush_epa": hs.get("off_rush_epa", hs["off_epa"]),
+                "home_pass_rate": hs.get("pass_rate", 57.5),
+                "away_pass_epa": as_.get("off_pass_epa", as_["off_epa"]),
+                "away_rush_epa": as_.get("off_rush_epa", as_["off_epa"]),
+                "away_pass_rate": as_.get("pass_rate", 57.5),
+            },
             "home_injury_pts": round(h_inj_pts, 1),
             "away_injury_pts": round(a_inj_pts, 1),
             "home_injuries_top": [
@@ -852,7 +943,7 @@ class BlitzEngine:
                         sim["weather"] = {"roof": st_inf[3], "temp_c": st_inf[4], "wind_kmh": st_inf[5], "condition": "Registrado"}
                 else:
                     live_w = ev.get("weather") or comp.get("weather")
-                    sim = self.simulate_matchup(a_abbr, h_abbr, seed_id=gid, live_weather=live_w)
+                    sim = self.simulate_matchup(a_abbr, h_abbr, seed_id=gid, live_weather=live_w, kickoff_iso=ev["date"])
                     if not sim:
                         continue
                     best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
@@ -882,6 +973,7 @@ class BlitzEngine:
                         market_total=mkt_total,
                         seed_id=gid,
                         live_weather=live_w,
+                        kickoff_iso=ev["date"],
                     )
                     if not sim:
                         continue
