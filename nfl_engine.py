@@ -1,6 +1,7 @@
 import os
 import json
 import math
+import hashlib
 import requests
 import numpy as np
 import pandas as pd
@@ -53,6 +54,19 @@ def norm_abbr(abbr: str) -> str:
     return mapping.get(str(abbr).upper(), str(abbr).upper())
 
 
+def build_lock_seal(game_id: str, pick_label: str, prob: float) -> dict:
+    tz_mx = timezone(timedelta(hours=-6))
+    now_mx = datetime.now(tz_mx)
+    time_str = now_mx.strftime("%d %b · %I:%M %p CDMX").upper()
+    raw = f"{game_id}|{pick_label}|{prob}|{now_mx.strftime('%Y-%m-%d')}"
+    short_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:6].upper()
+    return {
+        "locked_at": time_str,
+        "locked_iso": now_mx.isoformat(),
+        "lock_hash": short_hash,
+    }
+
+
 class BlitzEngine:
     def __init__(self):
         self.state = self._load_json(NFL_STATE_FILE, {
@@ -66,6 +80,11 @@ class BlitzEngine:
             "total_mae": 10.2,
             "last_calibrated": datetime.now(timezone.utc).isoformat(),
             "calibration_log": [],
+        })
+        self.http = requests.Session()
+        self.http.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "application/json",
         })
         self.vault = SeasonVault()
         self.odds_provider = OddsProvider()
@@ -81,13 +100,16 @@ class BlitzEngine:
         self.league_avg_ppg = 22.5
 
     def _load_json(self, path, default):
+        merged = dict(default)
         if os.path.exists(path):
             try:
                 with open(path, "r") as f:
-                    return json.load(f)
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        merged.update(loaded)
             except Exception:
                 pass
-        return default
+        return merged
 
     def _save_state(self):
         with open(NFL_STATE_FILE, "w") as f:
@@ -109,6 +131,7 @@ class BlitzEngine:
                 real_hfa = float((non_neutral["home_score"] - non_neutral["away_score"]).mean())
                 self.state["hfa_points"] = round(float(np.clip(real_hfa, 1.0, 2.8)), 2)
 
+        hfa_pts = float(self.state.get("hfa_points", 1.85))
         elo = {t: 1500.0 for t in NFL_TEAMS}
         current_season = 2025
         elo_history = []
@@ -120,7 +143,7 @@ class BlitzEngine:
             if h not in elo or a not in elo:
                 continue
             elo_history.append({"game_id": row["game_id"], "home_elo_pre": elo[h], "away_elo_pre": elo[a]})
-            hfa_elo = 0.0 if row.get("location") == "Neutral" else (self.state["hfa_points"] * 25.0)
+            hfa_elo = 0.0 if row.get("location") == "Neutral" else (hfa_pts * 25.0)
             exp_h = 1.0 / (1.0 + 10.0 ** ((elo[a] - (elo[h] + hfa_elo)) / 400.0))
             margin = row["home_score"] - row["away_score"]
             actual_h = 1.0 if margin > 0 else (0.5 if margin == 0 else 0.0)
@@ -247,9 +270,10 @@ class BlitzEngine:
 
         val_df = df_ml.tail(64).copy()
         if len(val_df) >= 20:
+            hfa_pts = float(self.state.get("hfa_points", 1.85))
             ml_pred_spread = self.model_spread.predict(val_df[features])
-            struct_pred_spread = (val_df["elo_diff"] / 25.0) + self.state["hfa_points"] + (val_df["off_epa_diff"] + val_df["def_epa_diff"]) * 12.0
-            best_w = self.state["weight_structural"]
+            struct_pred_spread = (val_df["elo_diff"] / 25.0) + hfa_pts + (val_df["off_epa_diff"] + val_df["def_epa_diff"]) * 12.0
+            best_w = float(self.state.get("weight_structural", 0.60))
             best_mae = 999.0
             for w in np.linspace(0.40, 0.80, 9):
                 blend = w * struct_pred_spread + (1 - w) * ml_pred_spread
@@ -263,7 +287,7 @@ class BlitzEngine:
             struct_pred_total = (val_df["combined_pf"] + val_df["combined_pa"]) / 2.0
             residuals_total = val_df["actual_total"] - (best_w * struct_pred_total + (1 - best_w) * ml_pred_total)
 
-            v_num = float(self.state["version"].split("v")[-1]) + 0.1
+            v_num = float(self.state.get("version", "BLITZ-IA v2.0").split("v")[-1]) + 0.1
             self.state["version"] = f"BLITZ-IA v{v_num:.1f}"
             self.state["weight_structural"] = best_w
             self.state["weight_ml"] = round(1.0 - best_w, 2)
@@ -272,7 +296,7 @@ class BlitzEngine:
             self.state["std_spread"] = round(float(np.clip(np.std(residuals_spread), 12.2, 15.0)), 2)
             self.state["std_total"] = round(float(np.clip(np.std(residuals_total), 12.8, 15.8)), 2)
             self.state["last_calibrated"] = datetime.now(timezone.utc).isoformat()
-            self.state["calibration_log"].append({
+            self.state.setdefault("calibration_log", []).append({
                 "timestamp": self.state["last_calibrated"],
                 "version": self.state["version"],
                 "w_struct": self.state["weight_structural"],
@@ -281,6 +305,17 @@ class BlitzEngine:
             })
             self.state["calibration_log"] = self.state["calibration_log"][-15:]
             self._save_state()
+
+    def _is_chronic_injury(self, item: dict, threshold_days: int = 14) -> bool:
+        date_str = item.get("date")
+        if not date_str:
+            return False
+        try:
+            inj_dt = datetime.fromisoformat(str(date_str).replace("Z", "+00:00"))
+            days_out = (datetime.now(timezone.utc) - inj_dt).days
+            return days_out > threshold_days
+        except Exception:
+            return False
 
     def _parse_injury_item(self, item: dict, pos_war: dict, starter_qb: str = "") -> dict | None:
         status = str(item.get("status", "Questionable"))
@@ -307,8 +342,19 @@ class BlitzEngine:
             mult = 0.60
         else:
             mult = 0.20
+
         impact = round(base * mult, 2)
-        return {"player": name, "pos": pos, "status": status, "impact_pts": impact}
+        chronic = self._is_chronic_injury(item, threshold_days=14)
+        if chronic:
+            impact = round(impact * 0.20, 2)
+
+        return {
+            "player": name,
+            "pos": pos,
+            "status": status,
+            "chronic": chronic,
+            "impact_pts": impact,
+        }
 
     def fetch_injuries_and_news(self):
         pos_war = {
@@ -319,7 +365,7 @@ class BlitzEngine:
         name_to_abbr = {v[0].lower(): k for k, v in NFL_TEAMS.items()}
 
         try:
-            r = requests.get("https://site.api.espn.com/apis/site/v2/sports/football/nfl/injuries", timeout=8)
+            r = self.http.get("https://site.api.espn.com/apis/site/v2/sports/football/nfl/injuries", timeout=8)
             for block in r.json().get("injuries", []):
                 raw_abbr = block.get("team", {}).get("abbreviation", "") or block.get("abbreviation", "")
                 if not raw_abbr:
@@ -351,7 +397,7 @@ class BlitzEngine:
             try:
                 slug = espn_slug.get(abbr, abbr.lower())
                 s_qb = self.team_stats.get(abbr, {}).get("qb_name", "")
-                r_tm = requests.get(f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams/{slug}/roster", timeout=6)
+                r_tm = self.http.get(f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams/{slug}/roster", timeout=6)
                 for grp in r_tm.json().get("athletes", []):
                     items = grp.get("items", []) if isinstance(grp, dict) else [grp]
                     for ath in items:
@@ -368,7 +414,7 @@ class BlitzEngine:
         self.injuries = inj_map
 
         try:
-            r_news = requests.get("https://site.api.espn.com/apis/site/v2/sports/football/nfl/news?lang=es", timeout=8)
+            r_news = self.http.get("https://site.api.espn.com/apis/site/v2/sports/football/nfl/news?lang=es", timeout=8)
             articles = r_news.json().get("articles", [])[:12]
             self.news = [
                 {
@@ -435,6 +481,7 @@ class BlitzEngine:
         h_inj_pts = min(4.0, sum(x["impact_pts"] for x in h_inj_list[:5]) * 0.50)
         a_inj_pts = min(4.0, sum(x["impact_pts"] for x in a_inj_list[:5]) * 0.50)
 
+        hfa_pts = float(self.state.get("hfa_points", 1.85))
         epa_margin = ((hs["off_epa"] - as_["def_epa"]) - (as_["off_epa"] - hs["def_epa"])) * 24.0
         elo_margin = (hs["elo"] - as_["elo"]) / 25.0
         qb_margin = (hs["qb_epa"] - as_["qb_epa"]) * 12.0
@@ -445,7 +492,7 @@ class BlitzEngine:
             + (0.35 * epa_margin)
             + (0.12 * qb_margin)
             + (0.08 * form_margin)
-            + self.state["hfa_points"]
+            + hfa_pts
             - h_inj_pts
             + a_inj_pts
             + custom_qb_adj_home
@@ -469,8 +516,8 @@ class BlitzEngine:
             ml_margin = struct_margin
             ml_total = struct_total
 
-        w_s = self.state["weight_structural"]
-        w_m = self.state["weight_ml"]
+        w_s = float(self.state.get("weight_structural", 0.60))
+        w_m = float(self.state.get("weight_ml", 0.40))
         raw_margin = (w_s * struct_margin) + (w_m * ml_margin)
         raw_total = (w_s * struct_total) + (w_m * ml_total)
 
@@ -488,8 +535,8 @@ class BlitzEngine:
         proj_away_pts = round((proj_total - proj_margin) / 2.0, 1)
 
         rng = np.random.default_rng(abs(hash(seed_id)) % (2**32) if seed_id else None)
-        sim_margins = rng.normal(loc=proj_margin, scale=self.state["std_spread"], size=25000)
-        sim_totals = rng.normal(loc=proj_total, scale=self.state["std_total"], size=25000)
+        sim_margins = rng.normal(loc=proj_margin, scale=float(self.state.get("std_spread", 13.4)), size=25000)
+        sim_totals = rng.normal(loc=proj_total, scale=float(self.state.get("std_total", 13.8)), size=25000)
 
         adjusted_margins = []
         for m in sim_margins:
@@ -504,7 +551,7 @@ class BlitzEngine:
         prob_home_win = float(np.mean(adjusted_margins > 0))
         prob_away_win = float(np.mean(adjusted_margins < 0))
 
-        est_spread = -round((elo_margin + self.state["hfa_points"]) * 2) / 2.0
+        est_spread = -round((elo_margin + hfa_pts) * 2) / 2.0
         est_total = round(((hs["pf_pg"] + hs["pa_pg"] + as_["pf_pg"] + as_["pa_pg"]) / 2.0 + weather_total_adj) * 2) / 2.0
 
         line_spread = float(market_spread) if market_spread is not None else est_spread
@@ -542,8 +589,14 @@ class BlitzEngine:
             "prob_under": round(prob_under * 100, 2),
             "home_injury_pts": round(h_inj_pts, 1),
             "away_injury_pts": round(a_inj_pts, 1),
-            "home_injuries_top": [f"{x['player']} ({x['pos']} · {x['status']})" for x in h_inj_list[:5]],
-            "away_injuries_top": [f"{x['player']} ({x['pos']} · {x['status']})" for x in a_inj_list[:5]],
+            "home_injuries_top": [
+                f"{x['player']} ({x['pos']} · {x['status']}{' · Crónica' if x.get('chronic') else ''})"
+                for x in h_inj_list[:5]
+            ],
+            "away_injuries_top": [
+                f"{x['player']} ({x['pos']} · {x['status']}{' · Crónica' if x.get('chronic') else ''})"
+                for x in a_inj_list[:5]
+            ],
             "home_last5": hs.get("last5", []),
             "away_last5": as_.get("last5", []),
             "weather": {"roof": roof, "temp_c": temp_c, "wind_kmh": wind_kmh, "condition": condition_txt},
@@ -748,7 +801,7 @@ class BlitzEngine:
 
     def _fetch_espn_week(self, week_num: int):
         url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=2&week={week_num}"
-        r = requests.get(url, timeout=8)
+        r = self.http.get(url, timeout=10)
         events = r.json().get("events", [])
         pre_events = [e for e in events if e["competitions"][0]["status"]["type"]["state"] == "pre"]
         odds_api_map = self.odds_provider.get_sport_odds_map("nfl", has_upcoming_games=len(pre_events) > 0)
@@ -776,8 +829,8 @@ class BlitzEngine:
             away_c = next(c for c in comp["competitors"] if c["homeAway"] == "away")
             h_abbr = norm_abbr(home_c["team"]["abbreviation"])
             a_abbr = norm_abbr(away_c["team"]["abbreviation"])
-            h_score = int(home_c.get("score", 0))
-            a_score = int(away_c.get("score", 0))
+            h_score = int(home_c.get("score", 0) or 0)
+            a_score = int(away_c.get("score", 0) or 0)
 
             try:
                 ko_mx = datetime.fromisoformat(ev["date"].replace("Z", "+00:00")).astimezone(tz_mx)
@@ -791,6 +844,9 @@ class BlitzEngine:
                 if locked:
                     sim = locked["simulation"]
                     best_pick = locked["best_pick"]
+                    if not sim.get("lock_hash"):
+                        seal = build_lock_seal(gid, best_pick["label"], best_pick["prob"])
+                        sim.update({"is_locked": True, **seal})
                     if "weather" not in sim:
                         st_inf = NFL_TEAMS.get(h_abbr, ("", "", "", "Outdoor", 15, 10))
                         sim["weather"] = {"roof": st_inf[3], "temp_c": st_inf[4], "wind_kmh": st_inf[5], "condition": "Registrado"}
@@ -799,14 +855,18 @@ class BlitzEngine:
                     sim = self.simulate_matchup(a_abbr, h_abbr, seed_id=gid, live_weather=live_w)
                     if not sim:
                         continue
-                    sim["odds_source"] = "Modelo NFL (Reconstruido)"
                     best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
+                    seal = build_lock_seal(gid, best_pick["label"], best_pick["prob"])
+                    sim.update({"odds_source": "Modelo NFL (Reconstruido)", "is_locked": True, **seal})
                     self.vault.save_game("nfl", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
                     vault_dirty = True
             else:
                 if locked and "Reconstruido" not in locked.get("simulation", {}).get("odds_source", ""):
                     sim = locked["simulation"]
                     best_pick = locked["best_pick"]
+                    if not sim.get("lock_hash"):
+                        seal = build_lock_seal(gid, best_pick["label"], best_pick["prob"])
+                        sim.update({"is_locked": True, **seal})
                 else:
                     espn_fb = OddsProvider.extract_espn_fallback(comp, "nfl")
                     api_q = odds_api_map.get(f"{a_abbr}_{h_abbr}", {})
@@ -839,6 +899,8 @@ class BlitzEngine:
                     best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
 
                     if should_lock_game:
+                        seal = build_lock_seal(gid, best_pick["label"], best_pick["prob"])
+                        sim.update(seal)
                         self.vault.save_game("nfl", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
                         vault_dirty = True
 
@@ -870,7 +932,7 @@ class BlitzEngine:
     def sync_live_schedule_and_audit(self):
         try:
             self.vault.reload()
-            r_curr = requests.get("https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard", timeout=8)
+            r_curr = self.http.get("https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard", timeout=8)
             curr_week = int(r_curr.json().get("week", {}).get("number", 14))
             curr_games = self._fetch_espn_week(curr_week)
 
