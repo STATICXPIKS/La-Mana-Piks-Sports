@@ -367,6 +367,18 @@ class FrostEngine:
         if not name:
             return None
 
+        ath_id = str(athlete.get("id", "") or "")
+        if not ath_id and isinstance(athlete.get("links"), list):
+            for lnk in athlete["links"]:
+                href = str(lnk.get("href", ""))
+                if "/id/" in href:
+                    ath_id = href.split("/id/")[1].split("/")[0]
+                    break
+        hs_obj = athlete.get("headshot", {})
+        headshot = hs_obj.get("href", "") if isinstance(hs_obj, dict) else (
+            f"https://a.espncdn.com/i/headshots/nhl/players/full/{ath_id}.png" if ath_id else ""
+        )
+
         base = 0.25 if pos == "G" else (0.14 if pos in ["C", "LW", "RW"] else 0.08)
         if any(k in status_low for k in ["out", "suspension"]):
             mult = 1.0
@@ -384,6 +396,8 @@ class FrostEngine:
 
         return {
             "player": name,
+            "player_id": ath_id,
+            "headshot": headshot,
             "pos": pos,
             "status": status,
             "chronic": chronic,
@@ -495,7 +509,6 @@ class FrostEngine:
 
         h_special = (hs["pp_pct"] - as_["pk_pct"]) * 0.008
         a_special = (as_["pp_pct"] - hs["pk_pct"]) * 0.008
-        # Ajuste por SV% real del portero proyectado (titular vs suplente) sobre ~29 tiros/juego
         h_goalie_factor = (0.905 - a_goalie["sv_pct"]) * 14.5
         a_goalie_factor = (0.905 - h_goalie["sv_pct"]) * 14.5
 
@@ -870,7 +883,7 @@ class FrostEngine:
                     seal = build_lock_seal(gid, best_pick["label"], best_pick["prob"])
                     sim.update({"odds_source": "Modelo NHL (Reconstruido)", "is_locked": True, **seal})
             else:
-                if locked and "Reconstruido" not in locked.get("simulation", {}).get("odds_source", ""):
+                if locked and should_lock_day and "Reconstruido" not in locked.get("simulation", {}).get("odds_source", ""):
                     sim = locked["simulation"]
                     best_pick = locked["best_pick"]
                     if not sim.get("lock_hash"):
