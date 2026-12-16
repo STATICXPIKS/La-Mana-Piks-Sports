@@ -602,47 +602,104 @@ class BlitzEngine:
         try:
             tz_mx = timezone(timedelta(hours=-6))
             ko_mx = datetime.fromisoformat(kickoff_iso.replace("Z", "+00:00")).astimezone(tz_mx)
-            # 5 = Sábado, 6 = Domingo
             return ko_mx.weekday() in (5, 6)
         except Exception:
             return True
 
+    def _score_parlay_leg(self, game: dict) -> float:
+        bp = game["best_pick"]
+        sim = game.get("simulation", {})
+        prob = float(bp.get("prob", 50.0))
+        edge = float(bp.get("edge", 0.0))
+        mkt = bp.get("market", "")
+
+        score = (prob * 0.65) + (max(edge, 0.0) * 2.2)
+        if mkt in ("SPREAD", "PL") and "+" in bp.get("label", ""):
+            score += 2.2
+
+        h_inj = float(sim.get("home_injury_pts", 0.0))
+        a_inj = float(sim.get("away_injury_pts", 0.0))
+        side = bp.get("side", "")
+        if (side == game.get("home_team") and h_inj >= 2.5) or (
+            side == game.get("away_team") and a_inj >= 2.5
+        ):
+            score -= 2.0
+
+        return round(score, 2)
+
     def _build_week_parlays(self, games_list: list, week_num: int):
         if not games_list:
             return {"confiable": None, "arriesgado": None}
-        # Solo incluye juegos de fin de semana (sábado y domingo) en los parlays semanales de NFL
+
         weekend_games = [g for g in games_list if self._is_weekend_game(g.get("kickoff", ""))]
         pool_games = weekend_games if weekend_games else games_list
+        n_games = len(pool_games)
+        if n_games < 2:
+            return {"confiable": None, "arriesgado": None}
 
-        ordered = sorted(pool_games, key=lambda x: x["best_pick"]["prob"], reverse=True)
-        legs_all = []
-        for g in ordered:
-            bp = g["best_pick"]
-            legs_all.append({
-                "game_id": g["game_id"],
-                "matchup": f"{g['home_team']} vs {g['away_team']}",
-                "home_team": g["home_team"],
-                "away_team": g["away_team"],
-                "home_logo": g["home_logo"],
-                "away_logo": g["away_logo"],
-                "kickoff": g["kickoff"],
-                "pick_label": bp["label"],
-                "prob": bp["prob"],
-                "status": g["audit_status"],
-                "final_score": f"{g['home_score']}-{g['away_score']}" if g["status"] == "post" else "",
-            })
+        scored = sorted(pool_games, key=self._score_parlay_leg, reverse=True)
+        target_safe = 3 if n_games >= 3 else 2
 
-        high_conf_pool = [l for l in legs_all if l["prob"] >= 63.0]
-        top3 = high_conf_pool[:3] if len(high_conf_pool) >= 3 else legs_all[: min(3, len(legs_all))]
+        # 1. Parlay Confiable: filtro principal prob >= 62.0% y edge >= 3.0%
+        safe_games = [
+            g for g in scored
+            if g["best_pick"]["prob"] >= 62.0 and g["best_pick"].get("edge", 0.0) >= 3.0
+        ][:target_safe]
 
-        if len(high_conf_pool) >= 5:
-            risky_legs = high_conf_pool[: min(7, len(high_conf_pool))]
-        else:
-            risky_legs = high_conf_pool if high_conf_pool else legs_all[: min(5, len(legs_all))]
+        # Respaldo controlado: prob >= 58.5% y edge >= 2.5% si no completa 2-3 piernas
+        if len(safe_games) < target_safe:
+            chosen_ids = {g["game_id"] for g in safe_games}
+            backup_pool = [
+                g for g in scored
+                if g["game_id"] not in chosen_ids
+                and g["best_pick"]["prob"] >= 58.5
+                and g["best_pick"].get("edge", 0.0) >= 2.5
+            ]
+            safe_games.extend(backup_pool[: target_safe - len(safe_games)])
+
+        if len(safe_games) < 2:
+            chosen_ids = {g["game_id"] for g in safe_games}
+            extra = [g for g in scored if g["game_id"] not in chosen_ids]
+            safe_games.extend(extra[: 2 - len(safe_games)])
+
+        # 2. Parlay Arriesgado: solo si hay >= 5 juegos en el fin de semana
+        # Toma las piernas del Confiable y complementa con prob >= 57.0% y edge >= 2.2%
+        risky_games = []
+        if n_games >= 5 and len(safe_games) >= 2:
+            max_risky = 5 if n_games == 5 else 7
+            min_risky = 4 if n_games == 5 else 5
+            safe_ids = {g["game_id"] for g in safe_games}
+            complements = [
+                g for g in scored
+                if g["game_id"] not in safe_ids
+                and g["best_pick"]["prob"] >= 57.0
+                and g["best_pick"].get("edge", 0.0) >= 2.2
+            ]
+            combined = list(safe_games) + complements[: max_risky - len(safe_games)]
+            if len(combined) >= min_risky:
+                risky_games = combined
+
+        def to_legs(g_list):
+            return [
+                {
+                    "game_id": g["game_id"],
+                    "matchup": f"{g['home_team']} vs {g['away_team']}",
+                    "home_team": g["home_team"],
+                    "away_team": g["away_team"],
+                    "home_logo": g["home_logo"],
+                    "away_logo": g["away_logo"],
+                    "kickoff": g["kickoff"],
+                    "pick_label": g["best_pick"]["label"],
+                    "prob": g["best_pick"]["prob"],
+                    "status": g["audit_status"],
+                    "final_score": f"{g['home_score']}-{g['away_score']}" if g["status"] == "post" else "",
+                }
+                for g in g_list
+            ]
 
         return {
-            "confiable": self._summarize_parlay(f"PARLAY BLITZ-IA CONFIABLE (S{week_num})", top3),
-            "arriesgado": self._summarize_parlay(f"PARLAY BLITZ-IA ARRIESGADO (S{week_num})", risky_legs),
+            "confiable": self._summarize_parlay(f"PARLAY BLITZ-IA CONFIABLE (S{week_num})", to_legs(safe_games)) if len(safe_games) >= 2 else None,
+            "arriesgado": self._summarize_parlay(f"PARLAY BLITZ-IA ARRIESGADO (S{week_num})", to_legs(risky_games)) if risky_games else None,
         }
 
     def _summarize_parlay(self, name: str, legs: list):
@@ -674,13 +731,6 @@ class BlitzEngine:
         }
 
     def _should_lock_nfl_game(self, ko_mx: datetime, now_mx: datetime, sat_first_ko: datetime = None) -> bool:
-        """
-        Reglas de sellado en hora CDMX:
-        - Jueves (weekday == 3): 4 horas antes de su kickoff.
-        - Sábado (weekday == 5): 4 horas antes del primer partido del sábado.
-        - Domingo (weekday == 6): Sábado anterior a las 3:00 PM (15:00 CDMX).
-        - Lunes (weekday == 0): 4 horas antes de su kickoff.
-        """
         wd = ko_mx.weekday()
         if wd == 6:
             sat_date = (ko_mx - timedelta(days=1)).date()
@@ -817,7 +867,6 @@ class BlitzEngine:
             curr_week = int(r_curr.json().get("week", {}).get("number", 14))
             curr_games = self._fetch_espn_week(curr_week)
 
-            # Si todos los juegos de la semana ya terminaron (ej. martes post-MNF), sella esa semana y avanza a la siguiente
             if curr_games and all(g["status"] == "post" for g in curr_games) and curr_week < 18:
                 self.vault.save_period_snapshot("nfl", str(curr_week), {
                     "week": curr_week,
