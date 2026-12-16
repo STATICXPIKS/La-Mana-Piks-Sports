@@ -417,7 +417,6 @@ class FrostEngine:
         prob_over = float(np.mean(totals > line_tot))
         prob_under = float(np.mean(totals < line_tot))
 
-        # Probabilidades en líneas alternativas (bajar Over 6.5 -> Over 5.5, o subir Under 5.5 -> Under 6.5)
         prob_over_55 = float(np.mean(totals > 5.5))
         prob_under_65 = float(np.mean(totals < 6.5))
 
@@ -476,7 +475,6 @@ class FrostEngine:
              "odds": sim.get("spread_away_odds"), "edge": calc_ev(sim["prob_away_pl"], sim.get("spread_away_odds"), 100.0 - pl_imp_h)},
         ]
 
-        # Totales principales cuando hay desviación >= 0.45 goles
         if edge_tot >= 0.45:
             cands.extend([
                 {"market": "TOTAL", "side": "OVER", "line": mkt_tot, "label": f"Over {mkt_tot} Goles", "prob": sim["prob_over"],
@@ -485,7 +483,6 @@ class FrostEngine:
                  "odds": sim.get("under_odds"), "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38)},
             ])
 
-        # Totales alternativos (5.5 / 6.5): entran como candidato oficial solo si prob >= 59% y cuota >= 1.56
         if mkt_tot >= 6.5 and sim.get("prob_over_55", 0) >= 59.0:
             base_ov = sim.get("over_odds") or 1.91
             alt_ov_odds = round(max(1.56, min(1.75, base_ov - 0.30)), 2)
@@ -511,7 +508,6 @@ class FrostEngine:
                 "edge": calc_ev(sim["prob_under_65"], alt_un_odds, 59.5),
             })
 
-        # Exige cuota >= 1.56 y edge > 2.5%; si el Total Alt (>=59%) supera en valor a ML y PL, gana el Pick Principal
         viable = [c for c in cands if c["prob"] >= 55.0 and c["edge"] > 2.5 and (not c["odds"] or c["odds"] >= 1.56)]
         if viable:
             return max(viable, key=lambda x: x["prob"] * 0.60 + x["edge"] * 1.4)
@@ -536,38 +532,94 @@ class FrostEngine:
             won = (h_score > a_score) if pick["side"] == h_abbr else (a_score > h_score)
             return "WIN" if won else "LOSS"
 
+    def _score_parlay_leg(self, game: dict) -> float:
+        bp = game["best_pick"]
+        sim = game.get("simulation", {})
+        prob = float(bp.get("prob", 50.0))
+        edge = float(bp.get("edge", 0.0))
+        mkt = bp.get("market", "")
+
+        score = (prob * 0.65) + (max(edge, 0.0) * 2.2)
+        if mkt in ("SPREAD", "PL") and "+" in bp.get("label", ""):
+            score += 2.2
+
+        side = bp.get("side", "")
+        if (side == game.get("home_team") and sim.get("home_b2b")) or (
+            side == game.get("away_team") and sim.get("away_b2b")
+        ):
+            score -= 3.5
+
+        return round(score, 2)
+
     def _build_daily_parlays(self, games_list: list, date_label: str):
-        if not games_list:
+        n_games = len(games_list) if games_list else 0
+        if n_games < 2:
             return {"confiable": None, "arriesgado": None}
-        ordered = sorted(games_list, key=lambda x: x["best_pick"]["prob"], reverse=True)
-        legs_all = []
-        for g in ordered:
-            bp = g["best_pick"]
-            legs_all.append({
-                "game_id": g["game_id"],
-                "matchup": f"{g['home_team']} vs {g['away_team']}",
-                "home_team": g["home_team"],
-                "away_team": g["away_team"],
-                "home_logo": g["home_logo"],
-                "away_logo": g["away_logo"],
-                "kickoff": g["kickoff"],
-                "pick_label": bp["label"],
-                "prob": bp["prob"],
-                "status": g["audit_status"],
-                "final_score": f"{g['home_score']}-{g['away_score']}" if g["status"] == "post" else "",
-            })
 
-        high_conf_pool = [l for l in legs_all if l["prob"] >= 63.0]
-        top3 = high_conf_pool[:3] if len(high_conf_pool) >= 3 else legs_all[: min(3, len(legs_all))]
+        scored = sorted(games_list, key=self._score_parlay_leg, reverse=True)
+        target_safe = 3 if n_games >= 3 else 2
 
-        if len(high_conf_pool) >= 5:
-            risky_legs = high_conf_pool[: min(7, len(high_conf_pool))]
-        else:
-            risky_legs = high_conf_pool if high_conf_pool else legs_all[: min(5, len(legs_all))]
+        # 1. Parlay Confiable: filtro principal prob >= 62.0% y edge >= 3.0%
+        safe_games = [
+            g for g in scored
+            if g["best_pick"]["prob"] >= 62.0 and g["best_pick"].get("edge", 0.0) >= 3.0
+        ][:target_safe]
+
+        # Respaldo controlado: prob >= 58.5% y edge >= 2.5% si no completa 2-3 piernas
+        if len(safe_games) < target_safe:
+            chosen_ids = {g["game_id"] for g in safe_games}
+            backup_pool = [
+                g for g in scored
+                if g["game_id"] not in chosen_ids
+                and g["best_pick"]["prob"] >= 58.5
+                and g["best_pick"].get("edge", 0.0) >= 2.5
+            ]
+            safe_games.extend(backup_pool[: target_safe - len(safe_games)])
+
+        # Garantía mínima de 2 piernas si hay al menos 2 juegos disponibles
+        if len(safe_games) < 2:
+            chosen_ids = {g["game_id"] for g in safe_games}
+            extra = [g for g in scored if g["game_id"] not in chosen_ids]
+            safe_games.extend(extra[: 2 - len(safe_games)])
+
+        # 2. Parlay Arriesgado: solo si hay >= 5 juegos en la jornada
+        # Toma las piernas del Confiable y complementa con prob >= 57.0% y edge >= 2.2%
+        risky_games = []
+        if n_games >= 5 and len(safe_games) >= 2:
+            max_risky = 5 if n_games == 5 else 7
+            min_risky = 4 if n_games == 5 else 5
+            safe_ids = {g["game_id"] for g in safe_games}
+            complements = [
+                g for g in scored
+                if g["game_id"] not in safe_ids
+                and g["best_pick"]["prob"] >= 57.0
+                and g["best_pick"].get("edge", 0.0) >= 2.2
+            ]
+            combined = list(safe_games) + complements[: max_risky - len(safe_games)]
+            if len(combined) >= min_risky:
+                risky_games = combined
+
+        def to_legs(g_list):
+            return [
+                {
+                    "game_id": g["game_id"],
+                    "matchup": f"{g['home_team']} vs {g['away_team']}",
+                    "home_team": g["home_team"],
+                    "away_team": g["away_team"],
+                    "home_logo": g["home_logo"],
+                    "away_logo": g["away_logo"],
+                    "kickoff": g["kickoff"],
+                    "pick_label": g["best_pick"]["label"],
+                    "prob": g["best_pick"]["prob"],
+                    "status": g["audit_status"],
+                    "final_score": f"{g['home_score']}-{g['away_score']}" if g["status"] == "post" else "",
+                }
+                for g in g_list
+            ]
 
         return {
-            "confiable": self._summarize_parlay(f"PARLAY FROST-IA CONFIABLE ({date_label})", top3),
-            "arriesgado": self._summarize_parlay(f"PARLAY FROST-IA ARRIESGADO ({date_label})", risky_legs),
+            "confiable": self._summarize_parlay(f"PARLAY FROST-IA CONFIABLE ({date_label})", to_legs(safe_games)) if len(safe_games) >= 2 else None,
+            "arriesgado": self._summarize_parlay(f"PARLAY FROST-IA ARRIESGADO ({date_label})", to_legs(risky_games)) if risky_games else None,
         }
 
     def _summarize_parlay(self, name: str, legs: list):
@@ -726,7 +778,11 @@ class FrostEngine:
                 "tomorrow": self._build_daily_parlays(tomo_games, f"MAÑANA {tomo_label}"),
             }
 
-            if yest_games:
+            saved_days = self.vault.get_all_periods("nhl")
+            existing_yest = saved_days.get(yest, {})
+            has_pending_yest = any(g.get("status") != "post" for g in existing_yest.get("games", []))
+
+            if yest_games and (not existing_yest or has_pending_yest or all(g["status"] == "post" for g in yest_games)):
                 self.vault.save_period_snapshot("nhl", yest, {
                     "date_key": yest,
                     "label": yest_label,
