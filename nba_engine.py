@@ -356,8 +356,23 @@ class DunkEngine:
         name = athlete.get("displayName") or athlete.get("fullName") or ""
         if not name:
             return None
+
+        ath_id = str(athlete.get("id", "") or "")
+        if not ath_id and isinstance(athlete.get("links"), list):
+            for lnk in athlete["links"]:
+                href = str(lnk.get("href", ""))
+                if "/id/" in href:
+                    ath_id = href.split("/id/")[1].split("/")[0]
+                    break
+        hs_obj = athlete.get("headshot", {})
+        headshot = hs_obj.get("href", "") if isinstance(hs_obj, dict) else (
+            f"https://a.espncdn.com/i/headshots/nba/players/full/{ath_id}.png" if ath_id else ""
+        )
+
         return {
             "player": name,
+            "player_id": ath_id,
+            "headshot": headshot,
             "pos": pos,
             "status": status,
             "chronic": chronic,
@@ -502,7 +517,6 @@ class DunkEngine:
         if h_fat["is_3in4"] and a_fat["is_3in4"]:
             exp_pace -= 0.6
 
-        # Eficiencia ofensiva/defensiva directa (sin sesgo artificial por league_avg_ppg bajo)
         h_off_exp = (hs["ortg"] + as_["drtg"]) / 2.0
         a_off_exp = (as_["ortg"] + hs["drtg"]) / 2.0
 
@@ -544,7 +558,6 @@ class DunkEngine:
             proj_margin = raw_margin
 
         if market_total is not None:
-            # Anclaje equilibrado con el total del mercado para evitar sesgo sistemático al Under
             proj_total = (0.45 * raw_total) + (0.55 * float(market_total))
         else:
             proj_total = raw_total
@@ -641,7 +654,6 @@ class DunkEngine:
              "odds": sim.get("spread_away_odds"), "edge": calc_ev(sim["prob_away_cover"], sim.get("spread_away_odds"), 52.38)},
         ]
 
-        # Solo incluir Over/Under como pick principal cuando exista diferencia real >= 3.5 pts con la línea
         if edge_tot >= 3.5:
             cands.extend([
                 {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Pts", "prob": sim["prob_over"],
