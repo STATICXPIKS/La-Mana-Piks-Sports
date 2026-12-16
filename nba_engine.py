@@ -74,7 +74,7 @@ def build_lock_seal(game_id: str, pick_label: str, prob: float) -> dict:
 class DunkEngine:
     def __init__(self):
         self.state = self._load_json(NBA_STATE_FILE, {
-            "version": "DUNK-IA v2.3",
+            "version": "DUNK-IA v2.4",
             "weight_efficiency": 0.58,
             "weight_ml": 0.42,
             "hca_points": 2.4,
@@ -305,7 +305,7 @@ class DunkEngine:
             eff_tot = (val["combined_rtg"] / 100.0) * val["expected_pace"]
             res_tot = val["actual_total"] - (best_w * eff_tot + (1 - best_w) * ml_tot)
 
-            v_num = float(self.state.get("version", "DUNK-IA v2.3").split("v")[-1]) + 0.1
+            v_num = float(self.state.get("version", "DUNK-IA v2.4").split("v")[-1]) + 0.1
             self.state["version"] = f"DUNK-IA v{v_num:.1f}"
             self.state["weight_efficiency"] = best_w
             self.state["weight_ml"] = round(1.0 - best_w, 2)
@@ -453,14 +453,14 @@ class DunkEngine:
         pts_penalty = 0.0
         tags = []
         if is_3in4:
-            pts_penalty -= 2.6
+            pts_penalty -= 1.8
             tags.append("3-in-4 Nights")
         elif is_b2b:
-            pts_penalty -= 1.8
+            pts_penalty -= 1.4
             tags.append("Back-to-Back")
 
         if is_long_road:
-            pts_penalty -= 1.1
+            pts_penalty -= 0.8
             tags.append(f"Gira Visita #{consecutive_away}")
 
         return {
@@ -490,8 +490,8 @@ class DunkEngine:
 
         h_inj_list = self.injuries.get(home_team, [])
         a_inj_list = self.injuries.get(away_team, [])
-        h_inj_pts = min(6.5, sum(x["impact_pts"] for x in h_inj_list) * 0.65)
-        a_inj_pts = min(6.5, sum(x["impact_pts"] for x in a_inj_list) * 0.65)
+        h_inj_pts = min(5.0, sum(x["impact_pts"] for x in h_inj_list) * 0.50)
+        a_inj_pts = min(5.0, sum(x["impact_pts"] for x in a_inj_list) * 0.50)
 
         h_fat = self._compute_fatigue_profile(home_team, is_away_today=False)
         a_fat = self._compute_fatigue_profile(away_team, is_away_today=True)
@@ -499,12 +499,12 @@ class DunkEngine:
         a_fat_pts = a_fat["pts_adj"]
 
         exp_pace = (hs["pace"] + as_["pace"]) / 2.0
-        if h_fat["is_3in4"] or a_fat["is_3in4"]:
-            exp_pace -= 0.9
+        if h_fat["is_3in4"] and a_fat["is_3in4"]:
+            exp_pace -= 0.6
 
-        league_ortg = (self.league_avg_ppg / 98.5) * 100.0
-        h_proj_rtg = hs["ortg"] + as_["drtg"] - league_ortg
-        a_proj_rtg = as_["ortg"] + hs["drtg"] - league_ortg
+        # Eficiencia ofensiva/defensiva directa (sin sesgo artificial por league_avg_ppg bajo)
+        h_off_exp = (hs["ortg"] + as_["drtg"]) / 2.0
+        a_off_exp = (as_["ortg"] + hs["drtg"]) / 2.0
 
         base_hca = 0.0 if neutral_site else float(self.state.get("hca_points", 2.4))
         altitude_bonus = 0.0
@@ -512,8 +512,8 @@ class DunkEngine:
             altitude_bonus = 1.85 if (a_fat["is_b2b"] or a_fat["is_3in4"]) else 1.35
         hca = base_hca + altitude_bonus
 
-        eff_home_pts = (h_proj_rtg / 100.0) * exp_pace + (hca / 2.0) - h_inj_pts + h_fat_pts + custom_adj_home
-        eff_away_pts = (a_proj_rtg / 100.0) * exp_pace - (hca / 2.0) - a_inj_pts + a_fat_pts + custom_adj_away
+        eff_home_pts = (h_off_exp / 100.0) * exp_pace + (hca / 2.0) - (h_inj_pts * 0.6) + (h_fat_pts * 0.5) + custom_adj_home
+        eff_away_pts = (a_off_exp / 100.0) * exp_pace - (hca / 2.0) - (a_inj_pts * 0.6) + (a_fat_pts * 0.5) + custom_adj_away
 
         eff_margin = eff_home_pts - eff_away_pts
         eff_total = eff_home_pts + eff_away_pts
@@ -528,7 +528,7 @@ class DunkEngine:
                 "combined_rtg": (hs["ortg"] + as_["drtg"] + as_["ortg"] + hs["drtg"]) / 2.0,
             }])
             ml_margin = float(self.model_spread.predict(X_p)[0]) + altitude_bonus - h_inj_pts + a_inj_pts + h_fat_pts - a_fat_pts + custom_adj_home - custom_adj_away
-            ml_total = float(self.model_total.predict(X_p)[0]) - (h_inj_pts + a_inj_pts) * 0.5 + (h_fat_pts + a_fat_pts) * 0.65 + custom_adj_home + custom_adj_away
+            ml_total = float(self.model_total.predict(X_p)[0]) - (h_inj_pts + a_inj_pts) * 0.35 + (h_fat_pts + a_fat_pts) * 0.35 + custom_adj_home + custom_adj_away
         else:
             ml_margin = eff_margin
             ml_total = eff_total
@@ -544,7 +544,8 @@ class DunkEngine:
             proj_margin = raw_margin
 
         if market_total is not None:
-            proj_total = (0.60 * raw_total) + (0.40 * float(market_total))
+            # Anclaje equilibrado con el total del mercado para evitar sesgo sistemático al Under
+            proj_total = (0.45 * raw_total) + (0.55 * float(market_total))
         else:
             proj_total = raw_total
 
@@ -564,7 +565,7 @@ class DunkEngine:
         prob_away_win = float(np.mean(final_margins < 0))
 
         est_spread = -round(((hs["elo"] - as_["elo"]) / 28.0 + hca) * 2) / 2.0
-        est_total = round((self.league_avg_ppg * 2.0) * 2) / 2.0
+        est_total = round(((hs["pf_pg"] + hs["pa_pg"] + as_["pf_pg"] + as_["pa_pg"]) / 2.0) * 2) / 2.0
 
         line_spread = float(market_spread) if market_spread is not None else est_spread
         line_total = float(market_total) if market_total is not None else est_total
@@ -621,6 +622,7 @@ class DunkEngine:
     def _select_best_pick(self, sim: dict, away: str, home: str):
         sp_h = sim["market_spread"]
         sp_a = -sp_h
+        edge_tot = abs(sim["proj_total"] - sim["market_total"])
 
         def calc_ev(prob_pct, dec_odds, fallback_imp):
             if dec_odds and dec_odds > 1.01:
@@ -637,11 +639,17 @@ class DunkEngine:
              "odds": sim.get("spread_home_odds"), "edge": calc_ev(sim["prob_home_cover"], sim.get("spread_home_odds"), 52.38)},
             {"market": "SPREAD", "side": away, "label": f"{away} {sp_a:+g} (Spread)", "prob": sim["prob_away_cover"],
              "odds": sim.get("spread_away_odds"), "edge": calc_ev(sim["prob_away_cover"], sim.get("spread_away_odds"), 52.38)},
-            {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Pts", "prob": sim["prob_over"],
-             "odds": sim.get("over_odds"), "edge": calc_ev(sim["prob_over"], sim.get("over_odds"), 52.38)},
-            {"market": "TOTAL", "side": "UNDER", "label": f"Under {sim['market_total']} Pts", "prob": sim["prob_under"],
-             "odds": sim.get("under_odds"), "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38)},
         ]
+
+        # Solo incluir Over/Under como pick principal cuando exista diferencia real >= 3.5 pts con la línea
+        if edge_tot >= 3.5:
+            cands.extend([
+                {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Pts", "prob": sim["prob_over"],
+                 "odds": sim.get("over_odds"), "edge": calc_ev(sim["prob_over"], sim.get("over_odds"), 52.38)},
+                {"market": "TOTAL", "side": "UNDER", "label": f"Under {sim['market_total']} Pts", "prob": sim["prob_under"],
+                 "odds": sim.get("under_odds"), "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38)},
+            ])
+
         viable = [c for c in cands if c["prob"] >= 54.0 and c["edge"] > 1.5 and (not c["odds"] or c["odds"] >= 1.50)]
         if viable:
             return max(viable, key=lambda x: x["prob"] * 0.65 + x["edge"] * 1.3)
@@ -829,7 +837,7 @@ class DunkEngine:
                     seal = build_lock_seal(gid, best_pick["label"], best_pick["prob"])
                     sim.update({"odds_source": "Modelo NBA (Reconstruido)", "is_locked": True, **seal})
             else:
-                if locked and "Reconstruido" not in locked.get("simulation", {}).get("odds_source", ""):
+                if locked and should_lock_day and "Reconstruido" not in locked.get("simulation", {}).get("odds_source", ""):
                     sim = locked["simulation"]
                     best_pick = locked["best_pick"]
                     if not sim.get("lock_hash"):
