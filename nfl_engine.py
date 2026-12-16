@@ -154,15 +154,16 @@ class BlitzEngine:
             print(f"[WARN] QB stats fallback: {e}")
 
         for team in NFL_TEAMS:
-            tg = season_games[(season_games["home_team"] == team) | (season_games["away_team"] == team)].sort_values("week")
+            tg = season_games[(season_games["home_team"] == team) | (season_games["away_team"] == team)].sort_values(["week", "gameday"])
             if tg.empty:
                 continue
             pf, pa, wins, losses, ties = 0, 0, 0, 0, 0
-            margins, recent_pf, recent_pa = [], [], []
+            margins, recent_pf, recent_pa, last5 = [], [], [], []
             for _, r in tg.iterrows():
                 is_home = r["home_team"] == team
-                s_for = r["home_score"] if is_home else r["away_score"]
-                s_agt = r["away_score"] if is_home else r["home_score"]
+                opp = r["away_team"] if is_home else r["home_team"]
+                s_for = int(r["home_score"] if is_home else r["away_score"])
+                s_agt = int(r["away_score"] if is_home else r["home_score"])
                 pf += s_for
                 pa += s_agt
                 margins.append(s_for - s_agt)
@@ -170,10 +171,14 @@ class BlitzEngine:
                 recent_pa.append(s_agt)
                 if s_for > s_agt:
                     wins += 1
+                    res_code = "W"
                 elif s_for < s_agt:
                     losses += 1
+                    res_code = "L"
                 else:
                     ties += 1
+                    res_code = "D"
+                last5.append({"opp": opp, "score": f"{s_for}-{s_agt}", "res": res_code})
 
             gp = max(wins + losses + ties, 1)
             pf_season = pf / gp
@@ -208,6 +213,7 @@ class BlitzEngine:
                 "pyth_pct": round(pyth * 100, 1),
                 "qb_name": qb_info["qb_name"],
                 "qb_epa": qb_info["qb_epa"],
+                "last5": last5[-5:],
             }
 
     def train_and_recalibrate(self, completed_games: pd.DataFrame):
@@ -538,6 +544,8 @@ class BlitzEngine:
             "away_injury_pts": round(a_inj_pts, 1),
             "home_injuries_top": [f"{x['player']} ({x['pos']} · {x['status']})" for x in h_inj_list[:5]],
             "away_injuries_top": [f"{x['player']} ({x['pos']} · {x['status']})" for x in a_inj_list[:5]],
+            "home_last5": hs.get("last5", []),
+            "away_last5": as_.get("last5", []),
             "weather": {"roof": roof, "temp_c": temp_c, "wind_kmh": wind_kmh, "condition": condition_txt},
             "key_numbers": {
                 "margin_3_pct": round(float(np.mean(np.abs(adjusted_margins) == 3)) * 100, 1),
@@ -640,13 +648,11 @@ class BlitzEngine:
         scored = sorted(pool_games, key=self._score_parlay_leg, reverse=True)
         target_safe = 3 if n_games >= 3 else 2
 
-        # 1. Parlay Confiable: filtro principal prob >= 62.0% y edge >= 3.0%
         safe_games = [
             g for g in scored
             if g["best_pick"]["prob"] >= 62.0 and g["best_pick"].get("edge", 0.0) >= 3.0
         ][:target_safe]
 
-        # Respaldo controlado: prob >= 58.5% y edge >= 2.5% si no completa 2-3 piernas
         if len(safe_games) < target_safe:
             chosen_ids = {g["game_id"] for g in safe_games}
             backup_pool = [
@@ -662,8 +668,6 @@ class BlitzEngine:
             extra = [g for g in scored if g["game_id"] not in chosen_ids]
             safe_games.extend(extra[: 2 - len(safe_games)])
 
-        # 2. Parlay Arriesgado: solo si hay >= 5 juegos en el fin de semana
-        # Toma las piernas del Confiable y complementa con prob >= 57.0% y edge >= 2.2%
         risky_games = []
         if n_games >= 5 and len(safe_games) >= 2:
             max_risky = 5 if n_games == 5 else 7
@@ -837,6 +841,9 @@ class BlitzEngine:
                     if should_lock_game:
                         self.vault.save_game("nfl", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
                         vault_dirty = True
+
+            sim["home_last5"] = self.team_stats.get(h_abbr, {}).get("last5", sim.get("home_last5", []))
+            sim["away_last5"] = self.team_stats.get(a_abbr, {}).get("last5", sim.get("away_last5", []))
 
             audit_status = self._eval_pick_outcome(best_pick, status_type, h_score, a_score, sim, h_abbr)
             out.append({
