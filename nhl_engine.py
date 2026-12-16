@@ -1,6 +1,7 @@
 import os
 import json
 import math
+import hashlib
 import requests
 import numpy as np
 import pandas as pd
@@ -47,10 +48,27 @@ NHL_TEAMS = {
     "WPG": ("Winnipeg Jets", "Western", "Central"),
 }
 
+ESPN_NHL_SLUGS = {
+    "LAK": "la", "NJD": "nj", "SJS": "sj", "TBL": "tb", "UTA": "utah"
+}
+
 
 def norm_nhl(abbr: str) -> str:
     mapping = {"LA": "LAK", "NJ": "NJD", "SJ": "SJS", "TB": "TBL", "UTAH": "UTA", "ARI": "UTA"}
-    return mapping.get(abbr, abbr)
+    return mapping.get(str(abbr).upper(), str(abbr).upper())
+
+
+def build_lock_seal(game_id: str, pick_label: str, prob: float) -> dict:
+    tz_mx = timezone(timedelta(hours=-6))
+    now_mx = datetime.now(tz_mx)
+    time_str = now_mx.strftime("%d %b · %I:%M %p CDMX").upper()
+    raw = f"{game_id}|{pick_label}|{prob}|{now_mx.strftime('%Y-%m-%d')}"
+    short_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:6].upper()
+    return {
+        "locked_at": time_str,
+        "locked_iso": now_mx.isoformat(),
+        "lock_hash": short_hash,
+    }
 
 
 class FrostEngine:
@@ -64,6 +82,11 @@ class FrostEngine:
             "total_mae": 1.80,
             "last_calibrated": datetime.now(timezone.utc).isoformat(),
             "calibration_log": [],
+        })
+        self.http = requests.Session()
+        self.http.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "application/json",
         })
         self.vault = SeasonVault()
         self.odds_provider = OddsProvider()
@@ -80,13 +103,16 @@ class FrostEngine:
         self.league_avg_goals = 3.05
 
     def _load_json(self, path, default):
+        merged = dict(default)
         if os.path.exists(path):
             try:
                 with open(path, "r") as f:
-                    return json.load(f)
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        merged.update(loaded)
             except Exception:
                 pass
-        return default
+        return merged
 
     def _save_state(self):
         with open(NHL_STATE_FILE, "w") as f:
@@ -95,7 +121,7 @@ class FrostEngine:
     def fetch_nhl_standings_and_history(self):
         print("[FROST-IA] Sincronizando estadísticas reales NHL 2025-26 y 2026-27...")
         try:
-            r = requests.get("https://api-web.nhle.com/v1/standings/now", timeout=10)
+            r = self.http.get("https://api-web.nhle.com/v1/standings/now", timeout=10)
             standings = r.json().get("standings", [])
             gf_all, gp_all = 0, 0
             for row in standings:
@@ -160,7 +186,7 @@ class FrostEngine:
             for team in list(NHL_TEAMS.keys()):
                 try:
                     url = f"https://api-web.nhle.com/v1/club-schedule-season/{team}/{season_id}"
-                    res = requests.get(url, timeout=6).json()
+                    res = self.http.get(url, timeout=6).json()
                     for g in res.get("games", []):
                         if g.get("gameType") == 2 and g.get("gameState") in ["OFF", "FINAL"]:
                             gid = g["id"]
@@ -248,9 +274,10 @@ class FrostEngine:
 
         val = df_ml.tail(80).copy()
         if len(val) >= 25:
+            hia = float(self.state.get("home_ice_adv", 0.18))
             ml_margin = self.model_margin.predict(val[features])
-            pois_margin = (val["elo_diff"] / 150.0) + self.state["home_ice_adv"] + (val["xgf_diff"] + val["xga_diff"]) * 0.45
-            best_w = self.state["weight_poisson"]
+            pois_margin = (val["elo_diff"] / 150.0) + hia + (val["xgf_diff"] + val["xga_diff"]) * 0.45
+            best_w = float(self.state.get("weight_poisson", 0.62))
             best_mae = 999.0
             for w in np.linspace(0.40, 0.80, 9):
                 mae = mean_absolute_error(val["actual_margin"], w * pois_margin + (1 - w) * ml_margin)
@@ -258,14 +285,14 @@ class FrostEngine:
                     best_mae = mae
                     best_w = round(float(w), 2)
 
-            v_num = float(self.state["version"].split("v")[-1]) + 0.1
+            v_num = float(self.state.get("version", "FROST-IA v2.1").split("v")[-1]) + 0.1
             self.state["version"] = f"FROST-IA v{v_num:.1f}"
             self.state["weight_poisson"] = best_w
             self.state["weight_ml"] = round(1.0 - best_w, 2)
             self.state["goals_mae"] = round(float(best_mae), 2)
             self.state["total_mae"] = round(float(mean_absolute_error(val["actual_total"], self.model_total.predict(val[features]))), 2)
             self.state["last_calibrated"] = datetime.now(timezone.utc).isoformat()
-            self.state["calibration_log"].append({
+            self.state.setdefault("calibration_log", []).append({
                 "timestamp": self.state["last_calibrated"],
                 "version": self.state["version"],
                 "w_struct": self.state["weight_poisson"],
@@ -275,28 +302,98 @@ class FrostEngine:
             self.state["calibration_log"] = self.state["calibration_log"][-15:]
             self._save_state()
 
-    def fetch_injuries_and_news(self):
+    def _is_chronic_injury(self, item: dict, threshold_days: int = 14) -> bool:
+        date_str = item.get("date")
+        if not date_str:
+            return False
         try:
-            r = requests.get("https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/injuries", timeout=8)
-            inj_map = {t: [] for t in NHL_TEAMS}
-            for block in r.json().get("injuries", []):
-                abbr = norm_nhl(block.get("team", {}).get("abbreviation", ""))
-                if abbr not in inj_map:
-                    continue
-                for item in block.get("injuries", []):
-                    status = item.get("status", "Day-To-Day")
-                    athlete = item.get("athlete", {})
-                    pos = athlete.get("position", {}).get("abbreviation", "")
-                    name = athlete.get("displayName", "")
-                    if status == "Out":
-                        impact = 0.25 if pos == "G" else (0.14 if pos in ["C", "LW", "RW"] else 0.08)
-                        inj_map[abbr].append({"player": name, "pos": pos, "status": status, "impact_pts": impact})
-            self.injuries = inj_map
-        except Exception as e:
-            print(f"[WARN] NHL Injuries: {e}")
+            inj_dt = datetime.fromisoformat(str(date_str).replace("Z", "+00:00"))
+            days_out = (datetime.now(timezone.utc) - inj_dt).days
+            return days_out > threshold_days
+        except Exception:
+            return False
+
+    def _parse_nhl_injury(self, item: dict) -> dict | None:
+        status = str(item.get("status", "Day-To-Day"))
+        status_low = status.lower()
+        if any(k in status_low for k in ["injured reserve", "ir", "ltir"]):
+            return None
+
+        athlete = item.get("athlete", {})
+        pos = athlete.get("position", {}).get("abbreviation", "") if isinstance(athlete.get("position"), dict) else ""
+        name = athlete.get("displayName") or athlete.get("fullName") or ""
+        if not name:
+            return None
+
+        base = 0.25 if pos == "G" else (0.14 if pos in ["C", "LW", "RW"] else 0.08)
+        if any(k in status_low for k in ["out", "suspension"]):
+            mult = 1.0
+        elif "doubtful" in status_low:
+            mult = 0.65
+        elif any(k in status_low for k in ["day-to-day", "questionable", "probable"]):
+            mult = 0.25
+        else:
+            return None
+
+        impact = round(base * mult, 2)
+        chronic = self._is_chronic_injury(item, threshold_days=14)
+        if chronic:
+            impact = round(impact * 0.20, 2)
+
+        return {
+            "player": name,
+            "pos": pos,
+            "status": status,
+            "chronic": chronic,
+            "impact_pts": impact,
+        }
+
+    def fetch_injuries_and_news(self):
+        inj_map = {t: [] for t in NHL_TEAMS}
+        name_to_abbr = {v[0].lower(): k for k, v in NHL_TEAMS.items()}
 
         try:
-            r_news = requests.get("https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/news?lang=es", timeout=8)
+            r = self.http.get("https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/injuries", timeout=8)
+            for block in r.json().get("injuries", []):
+                raw_abbr = block.get("team", {}).get("abbreviation", "") or block.get("abbreviation", "")
+                if not raw_abbr:
+                    t_name = str(block.get("displayName", "") or block.get("team", {}).get("displayName", "")).lower()
+                    raw_abbr = name_to_abbr.get(t_name, "")
+                abbr = norm_nhl(raw_abbr)
+                for item in block.get("injuries", []):
+                    item_abbr = abbr or norm_nhl(item.get("athlete", {}).get("team", {}).get("abbreviation", ""))
+                    if item_abbr not in inj_map:
+                        continue
+                    parsed = self._parse_nhl_injury(item)
+                    if parsed:
+                        inj_map[item_abbr].append(parsed)
+        except Exception as e:
+            print(f"[WARN] NHL Injuries Global: {e}")
+
+        for abbr in NHL_TEAMS:
+            if inj_map[abbr]:
+                inj_map[abbr].sort(key=lambda x: x["impact_pts"], reverse=True)
+                continue
+            slug = ESPN_NHL_SLUGS.get(abbr, abbr.lower())
+            try:
+                r_tm = self.http.get(f"https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/teams/{slug}/roster", timeout=6)
+                for grp in r_tm.json().get("athletes", []):
+                    items = grp.get("items", []) if isinstance(grp, dict) else [grp]
+                    for ath in items:
+                        for inj in ath.get("injuries", []):
+                            inj_copy = dict(inj)
+                            inj_copy["athlete"] = ath
+                            parsed = self._parse_nhl_injury(inj_copy)
+                            if parsed:
+                                inj_map[abbr].append(parsed)
+                inj_map[abbr].sort(key=lambda x: x["impact_pts"], reverse=True)
+            except Exception:
+                pass
+
+        self.injuries = inj_map
+
+        try:
+            r_news = self.http.get("https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/news?lang=es", timeout=8)
             self.news = [
                 {
                     "headline": a.get("headline"),
@@ -338,10 +435,11 @@ class FrostEngine:
         h_goalie_factor = (0.905 - as_["sv_pct"]) * 7.5
         a_goalie_factor = (0.905 - hs["sv_pct"]) * 7.5
 
+        hia = float(self.state.get("home_ice_adv", 0.18))
         lambda_home_pois = max(
             1.5,
             (hs["xgf_pg"] * as_["xga_pg"] / league_avg_g)
-            + self.state["home_ice_adv"]
+            + hia
             + h_special
             + h_goalie_factor
             - h_inj_g
@@ -375,8 +473,8 @@ class FrostEngine:
             lambda_home_ml = lambda_home_pois
             lambda_away_ml = lambda_away_pois
 
-        w_p = self.state["weight_poisson"]
-        w_m = self.state["weight_ml"]
+        w_p = float(self.state.get("weight_poisson", 0.62))
+        w_m = float(self.state.get("weight_ml", 0.38))
         raw_lam_h = (w_p * lambda_home_pois) + (w_m * lambda_home_ml)
         raw_lam_a = (w_p * lambda_away_pois) + (w_m * lambda_away_ml)
 
@@ -450,8 +548,14 @@ class FrostEngine:
             "prob_under_65": round(prob_under_65 * 100, 2),
             "home_b2b": home_team in self.yesterday_teams,
             "away_b2b": away_team in self.yesterday_teams,
-            "home_injuries_top": [f"{x['player']} ({x['pos']})" for x in h_inj_list[:3]],
-            "away_injuries_top": [f"{x['player']} ({x['pos']})" for x in a_inj_list[:3]],
+            "home_injuries_top": [
+                f"{x['player']} ({x['pos']} · {x['status']}{' · Crónica' if x.get('chronic') else ''})"
+                for x in h_inj_list[:5]
+            ],
+            "away_injuries_top": [
+                f"{x['player']} ({x['pos']} · {x['status']}{' · Crónica' if x.get('chronic') else ''})"
+                for x in a_inj_list[:5]
+            ],
             "home_last5": hs.get("last5", []),
             "away_last5": as_.get("last5", []),
             "top_scores": top_scores,
@@ -651,7 +755,7 @@ class FrostEngine:
 
     def _fetch_espn_nhl_date(self, date_yyyymmdd: str):
         url = f"https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard?dates={date_yyyymmdd}"
-        r = requests.get(url, timeout=8)
+        r = self.http.get(url, timeout=10)
         events = r.json().get("events", [])
         if not events:
             return []
@@ -680,8 +784,8 @@ class FrostEngine:
             away_c = next(c for c in comp["competitors"] if c["homeAway"] == "away")
             h_abbr = norm_nhl(home_c["team"]["abbreviation"])
             a_abbr = norm_nhl(away_c["team"]["abbreviation"])
-            h_score = int(home_c.get("score", 0))
-            a_score = int(away_c.get("score", 0))
+            h_score = int(home_c.get("score", 0) or 0)
+            a_score = int(away_c.get("score", 0) or 0)
 
             locked = self.vault.get_game("nhl", gid, f"{h_abbr}_{a_abbr}")
 
@@ -689,12 +793,23 @@ class FrostEngine:
                 if locked:
                     sim = locked["simulation"]
                     best_pick = locked["best_pick"]
+                    if not sim.get("lock_hash"):
+                        seal = build_lock_seal(gid, best_pick["label"], best_pick["prob"])
+                        sim.update({"is_locked": True, **seal})
                 else:
-                    continue
+                    sim = self.simulate_matchup(a_abbr, h_abbr, seed_id=gid)
+                    if not sim:
+                        continue
+                    best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
+                    seal = build_lock_seal(gid, best_pick["label"], best_pick["prob"])
+                    sim.update({"odds_source": "Modelo NHL (Reconstruido)", "is_locked": True, **seal})
             else:
                 if locked and "Reconstruido" not in locked.get("simulation", {}).get("odds_source", ""):
                     sim = locked["simulation"]
                     best_pick = locked["best_pick"]
+                    if not sim.get("lock_hash"):
+                        seal = build_lock_seal(gid, best_pick["label"], best_pick["prob"])
+                        sim.update({"is_locked": True, **seal})
                 else:
                     espn_fb = OddsProvider.extract_espn_fallback(comp, "nhl")
                     api_q = odds_api_map.get(f"{a_abbr}_{h_abbr}", {})
@@ -719,6 +834,8 @@ class FrostEngine:
                     best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
 
                     if should_lock_day:
+                        seal = build_lock_seal(gid, best_pick["label"], best_pick["prob"])
+                        sim.update(seal)
                         self.vault.save_game("nhl", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
                         vault_dirty = True
 
@@ -750,7 +867,7 @@ class FrostEngine:
     def _get_teams_played_on_date(self, date_yyyymmdd: str) -> set:
         try:
             url = f"https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard?dates={date_yyyymmdd}"
-            events = requests.get(url, timeout=6).json().get("events", [])
+            events = self.http.get(url, timeout=6).json().get("events", [])
             teams = set()
             for ev in events:
                 for c in ev["competitions"][0]["competitors"]:
@@ -774,6 +891,16 @@ class FrostEngine:
             self.yesterday_teams = {g["home_team"] for g in yest_games} | {g["away_team"] for g in yest_games}
             today_games = self._fetch_espn_nhl_date(today)
             tomo_games = self._fetch_espn_nhl_date(tomo)
+
+            today_by_id = {g["game_id"]: g for g in today_games}
+            reconciled_yest = []
+            for yg in yest_games:
+                if yg.get("status") != "post" and yg["game_id"] in today_by_id:
+                    reconciled_yest.append(today_by_id[yg["game_id"]])
+                else:
+                    reconciled_yest.append(yg)
+            yest_games = reconciled_yest
+
             self.upcoming_games = today_games + tomo_games
 
             today_label = now_mx.strftime("%d %b").upper()
@@ -789,7 +916,7 @@ class FrostEngine:
             existing_yest = saved_days.get(yest, {})
             has_pending_yest = any(g.get("status") != "post" for g in existing_yest.get("games", []))
 
-            if yest_games and (not existing_yest or has_pending_yest or all(g["status"] == "post" for g in yest_games)):
+            if yest_games and (not existing_yest or has_pending_yest):
                 self.vault.save_period_snapshot("nhl", yest, {
                     "date_key": yest,
                     "label": yest_label,
