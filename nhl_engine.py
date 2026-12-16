@@ -74,7 +74,7 @@ def build_lock_seal(game_id: str, pick_label: str, prob: float) -> dict:
 class FrostEngine:
     def __init__(self):
         self.state = self._load_json(NHL_STATE_FILE, {
-            "version": "FROST-IA v2.1",
+            "version": "FROST-IA v2.2",
             "weight_poisson": 0.62,
             "weight_ml": 0.38,
             "goals_mae": 1.65,
@@ -91,6 +91,7 @@ class FrostEngine:
         self.vault = SeasonVault()
         self.odds_provider = OddsProvider()
         self.team_stats = {}
+        self.goalie_depth = {}
         self.elo_ratings = {t: 1500.0 for t in NHL_TEAMS}
         self.model_margin = None
         self.model_total = None
@@ -117,6 +118,37 @@ class FrostEngine:
     def _save_state(self):
         with open(NHL_STATE_FILE, "w") as f:
             json.dump(self.state, f, indent=2)
+
+    def fetch_goalie_depth(self):
+        print("[FROST-IA] Analizando porteros titulares vs. suplentes NHL (SV% y GS)...")
+        depth = {}
+        for abbr in NHL_TEAMS:
+            try:
+                url = f"https://api-web.nhle.com/v1/club-stats/{abbr}/now"
+                res = self.http.get(url, timeout=6).json()
+                goalies = res.get("goalies", [])
+                parsed = []
+                for g in goalies:
+                    gs = int(g.get("gamesStarted", 0) or g.get("gamesPlayed", 0))
+                    sv = float(g.get("savePercentage", 0.902) or 0.902)
+                    gaa = float(g.get("goalsAgainstAverage", 2.95) or 2.95)
+                    fn = g.get("firstName", {}).get("default", "")
+                    ln = g.get("lastName", {}).get("default", "")
+                    full_name = f"{fn} {ln}".strip() or "Portero"
+                    if gs > 0:
+                        parsed.append({"name": full_name, "gs": gs, "sv_pct": round(sv, 3), "gaa": round(gaa, 2)})
+                parsed.sort(key=lambda x: x["gs"], reverse=True)
+                if len(parsed) >= 2:
+                    depth[abbr] = {"starter": parsed[0], "backup": parsed[1]}
+                elif len(parsed) == 1:
+                    s = parsed[0]
+                    depth[abbr] = {
+                        "starter": s,
+                        "backup": {"name": "Suplente NHL", "gs": 1, "sv_pct": round(max(0.875, s["sv_pct"] - 0.015), 3), "gaa": round(s["gaa"] + 0.42, 2)},
+                    }
+            except Exception:
+                continue
+        self.goalie_depth = depth
 
     def fetch_nhl_standings_and_history(self):
         print("[FROST-IA] Sincronizando estadísticas reales NHL 2025-26 y 2026-27...")
@@ -151,6 +183,12 @@ class FrostEngine:
                 pk_pct = round(min(88.0, max(72.0, 79.5 - (ga_pg - 3.05) * 5.5)), 1)
                 pyth = (gf ** 2.05) / ((gf ** 2.05) + (ga ** 2.05)) if (gf + ga) > 0 else 0.500
 
+                g_info = self.goalie_depth.get(abbr, {})
+                starter_sv = g_info.get("starter", {}).get("sv_pct", sv_pct)
+                starter_name = g_info.get("starter", {}).get("name", "Titular")
+                backup_name = g_info.get("backup", {}).get("name", "Suplente")
+                backup_sv = g_info.get("backup", {}).get("sv_pct", round(starter_sv - 0.014, 3))
+
                 self.team_stats[abbr] = {
                     "abbr": abbr,
                     "name": NHL_TEAMS[abbr][0],
@@ -168,7 +206,11 @@ class FrostEngine:
                     "ga_pg": round(ga_pg, 2),
                     "xgf_pg": xgf_pg,
                     "xga_pg": xga_pg,
-                    "sv_pct": sv_pct,
+                    "sv_pct": round(starter_sv, 3),
+                    "starter_goalie": starter_name,
+                    "starter_sv": round(starter_sv, 3),
+                    "backup_goalie": backup_name,
+                    "backup_sv": round(backup_sv, 3),
                     "pp_pct": pp_pct,
                     "pk_pct": pk_pct,
                     "sog_pg": round(28.5 + (gf_pg - 3.0) * 2.2, 1),
@@ -285,7 +327,7 @@ class FrostEngine:
                     best_mae = mae
                     best_w = round(float(w), 2)
 
-            v_num = float(self.state.get("version", "FROST-IA v2.1").split("v")[-1]) + 0.1
+            v_num = float(self.state.get("version", "FROST-IA v2.2").split("v")[-1]) + 0.1
             self.state["version"] = f"FROST-IA v{v_num:.1f}"
             self.state["weight_poisson"] = best_w
             self.state["weight_ml"] = round(1.0 - best_w, 2)
@@ -406,6 +448,22 @@ class FrostEngine:
         except Exception as e:
             print(f"[WARN] NHL News: {e}")
 
+    def _resolve_projected_goalie(self, team_abbr: str, is_b2b: bool) -> dict:
+        ts = self.team_stats.get(team_abbr, {})
+        starter_name = ts.get("starter_goalie", "Titular")
+        starter_sv = float(ts.get("starter_sv", ts.get("sv_pct", 0.903)))
+        backup_name = ts.get("backup_goalie", "Suplente")
+        backup_sv = float(ts.get("backup_sv", round(starter_sv - 0.014, 3)))
+
+        inj_names = " ".join(x["player"].lower() for x in self.injuries.get(team_abbr, []) if "out" in x["status"].lower())
+        starter_last = starter_name.split()[-1].lower() if starter_name else ""
+        starter_out = bool(starter_last and starter_last in inj_names)
+
+        if starter_out or is_b2b:
+            role = "Suplente (B2B)" if (is_b2b and not starter_out) else "Suplente (Titular Out)"
+            return {"name": backup_name, "sv_pct": backup_sv, "role": role, "is_backup": True}
+        return {"name": starter_name, "sv_pct": starter_sv, "role": "Titular #1", "is_backup": False}
+
     def simulate_matchup(
         self,
         away_team: str,
@@ -424,16 +482,22 @@ class FrostEngine:
         league_avg_g = self.league_avg_goals
         h_inj_list = self.injuries.get(home_team, [])
         a_inj_list = self.injuries.get(away_team, [])
-        h_inj_g = min(0.28, sum(x["impact_pts"] for x in h_inj_list) * 0.75)
-        a_inj_g = min(0.28, sum(x["impact_pts"] for x in a_inj_list) * 0.75)
+        h_inj_g = min(0.28, sum(x["impact_pts"] for x in h_inj_list if x["pos"] != "G") * 0.75)
+        a_inj_g = min(0.28, sum(x["impact_pts"] for x in a_inj_list if x["pos"] != "G") * 0.75)
 
-        h_b2b = -0.26 if home_team in self.yesterday_teams else 0.0
-        a_b2b = -0.26 if away_team in self.yesterday_teams else 0.0
+        h_is_b2b = home_team in self.yesterday_teams
+        a_is_b2b = away_team in self.yesterday_teams
+        h_b2b = -0.22 if h_is_b2b else 0.0
+        a_b2b = -0.22 if a_is_b2b else 0.0
+
+        h_goalie = self._resolve_projected_goalie(home_team, h_is_b2b)
+        a_goalie = self._resolve_projected_goalie(away_team, a_is_b2b)
 
         h_special = (hs["pp_pct"] - as_["pk_pct"]) * 0.008
         a_special = (as_["pp_pct"] - hs["pk_pct"]) * 0.008
-        h_goalie_factor = (0.905 - as_["sv_pct"]) * 7.5
-        a_goalie_factor = (0.905 - hs["sv_pct"]) * 7.5
+        # Ajuste por SV% real del portero proyectado (titular vs suplente) sobre ~29 tiros/juego
+        h_goalie_factor = (0.905 - a_goalie["sv_pct"]) * 14.5
+        a_goalie_factor = (0.905 - h_goalie["sv_pct"]) * 14.5
 
         hia = float(self.state.get("home_ice_adv", 0.18))
         lambda_home_pois = max(
@@ -461,7 +525,7 @@ class FrostEngine:
                 "elo_diff": hs["elo"] - as_["elo"],
                 "xgf_diff": hs["xgf_pg"] - as_["xgf_pg"],
                 "xga_diff": as_["xga_pg"] - hs["xga_pg"],
-                "sv_diff": (hs["sv_pct"] - as_["sv_pct"]) * 100.0,
+                "sv_diff": (h_goalie["sv_pct"] - a_goalie["sv_pct"]) * 100.0,
                 "pp_pk_edge": (hs["pp_pct"] - as_["pk_pct"]) - (as_["pp_pct"] - hs["pk_pct"]),
                 "combined_xg": hs["xgf_pg"] + as_["xgf_pg"] + hs["xga_pg"] + as_["xga_pg"],
             }])
@@ -546,8 +610,10 @@ class FrostEngine:
             "prob_under": round(prob_under * 100, 2),
             "prob_over_55": round(prob_over_55 * 100, 2),
             "prob_under_65": round(prob_under_65 * 100, 2),
-            "home_b2b": home_team in self.yesterday_teams,
-            "away_b2b": away_team in self.yesterday_teams,
+            "home_b2b": h_is_b2b,
+            "away_b2b": a_is_b2b,
+            "home_goalie": h_goalie,
+            "away_goalie": a_goalie,
             "home_injuries_top": [
                 f"{x['player']} ({x['pos']} · {x['status']}{' · Crónica' if x.get('chronic') else ''})"
                 for x in h_inj_list[:5]
@@ -949,6 +1015,7 @@ class FrostEngine:
             print(f"[WARN] NHL Schedule Sync: {e}")
 
     def run_full_pipeline(self):
+        self.fetch_goalie_depth()
         hist = self.fetch_nhl_standings_and_history()
         self.train_and_recalibrate(hist)
         self.fetch_injuries_and_news()
