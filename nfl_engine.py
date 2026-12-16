@@ -356,6 +356,18 @@ class BlitzEngine:
         pos = athlete.get("position", {}).get("abbreviation", "UNK") if isinstance(athlete.get("position"), dict) else "UNK"
         name = athlete.get("displayName") or athlete.get("fullName") or "Jugador"
 
+        ath_id = str(athlete.get("id", "") or "")
+        if not ath_id and isinstance(athlete.get("links"), list):
+            for lnk in athlete["links"]:
+                href = str(lnk.get("href", ""))
+                if "/id/" in href:
+                    ath_id = href.split("/id/")[1].split("/")[0]
+                    break
+        hs_obj = athlete.get("headshot", {})
+        headshot = hs_obj.get("href", "") if isinstance(hs_obj, dict) else (
+            f"https://a.espncdn.com/i/headshots/nfl/players/full/{ath_id}.png" if ath_id else ""
+        )
+
         if pos == "QB":
             last_name = name.split()[-1].lower() if name else ""
             is_starter = bool(starter_qb and last_name and last_name in starter_qb.lower())
@@ -377,6 +389,8 @@ class BlitzEngine:
 
         return {
             "player": name,
+            "player_id": ath_id,
+            "headshot": headshot,
             "pos": pos,
             "status": status,
             "chronic": chronic,
@@ -878,16 +892,13 @@ class BlitzEngine:
     def _should_lock_nfl_game(self, ko_mx: datetime, now_mx: datetime, sat_first_ko: datetime = None) -> bool:
         wd = ko_mx.weekday()
         if wd == 6:
-            # Juegos de domingo: se sellan el sábado a las 3:00 PM CDMX
             sat_date = (ko_mx - timedelta(days=1)).date()
             lock_dt = datetime(sat_date.year, sat_date.month, sat_date.day, 15, 0, tzinfo=ko_mx.tzinfo)
             return now_mx >= lock_dt
         elif wd == 5:
-            # Juegos de sábado: 4 horas antes del primer partido del sábado
             ref_ko = sat_first_ko if sat_first_ko is not None else ko_mx
             return now_mx >= (ref_ko - timedelta(hours=4))
         else:
-            # Jueves / Lunes / Otros: 4 horas antes del kickoff
             return now_mx >= (ko_mx - timedelta(hours=4))
 
     def _fetch_espn_week(self, week_num: int):
@@ -952,7 +963,6 @@ class BlitzEngine:
                     self.vault.save_game("nfl", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
                     vault_dirty = True
             else:
-                # Si todavía NO es hora de sellar este partido (ej. miércoles antes del sábado 3pm), sigue abierto
                 if locked and should_lock_game and "Reconstruido" not in locked.get("simulation", {}).get("odds_source", ""):
                     sim = locked["simulation"]
                     best_pick = locked["best_pick"]
