@@ -50,6 +50,8 @@ ESPN_NBA_SLUGS = {
     "GSW": "gs", "NOP": "no", "NYK": "ny", "SAS": "sa", "UTA": "utah", "WAS": "wsh"
 }
 
+ALTITUDE_TEAMS = {"DEN", "UTA"}
+
 
 def norm_nba(abbr: str) -> str:
     mapping = {"GS": "GSW", "NO": "NOP", "NY": "NYK", "SA": "SAS", "UTAH": "UTA", "WSH": "WAS"}
@@ -72,7 +74,7 @@ def build_lock_seal(game_id: str, pick_label: str, prob: float) -> dict:
 class DunkEngine:
     def __init__(self):
         self.state = self._load_json(NBA_STATE_FILE, {
-            "version": "DUNK-IA v2.2",
+            "version": "DUNK-IA v2.3",
             "weight_efficiency": 0.58,
             "weight_ml": 0.42,
             "hca_points": 2.4,
@@ -100,6 +102,7 @@ class DunkEngine:
         self.daily_parlays = {}
         self.audit_days = []
         self.yesterday_teams = set()
+        self.recent_schedule_log = {t: [] for t in NBA_TEAMS}
         self.league_avg_ppg = 113.5
 
     def _load_json(self, path, default):
@@ -226,11 +229,16 @@ class DunkEngine:
         elo = {t: 1500.0 for t in NBA_TEAMS}
         elo_rows = []
         last5_map = {t: [] for t in NBA_TEAMS}
+        sched_log = {t: [] for t in NBA_TEAMS}
+
         for _, row in df_games.iterrows():
             h, a = row["home_team"], row["away_team"]
             hs_i, as_i = int(row["home_score"]), int(row["away_score"])
+            dt_iso = row["date"]
             last5_map[h].append({"opp": a, "score": f"{hs_i}-{as_i}", "res": "W" if hs_i > as_i else "L"})
             last5_map[a].append({"opp": h, "score": f"{as_i}-{hs_i}", "res": "W" if as_i > hs_i else "L"})
+            sched_log[h].append({"date": dt_iso, "away": False})
+            sched_log[a].append({"date": dt_iso, "away": True})
 
             elo_rows.append({"game_id": row["game_id"], "home_elo_pre": elo[h], "away_elo_pre": elo[a]})
             hfa_elo = 0.0 if row["neutral"] == 1 else (hca_pts * 28.0)
@@ -243,6 +251,7 @@ class DunkEngine:
             elo[a] -= delta
 
         self.elo_ratings = elo
+        self.recent_schedule_log = {t: v[-8:] for t, v in sched_log.items()}
         for t, r in elo.items():
             if t in self.team_stats:
                 self.team_stats[t]["elo"] = round(r, 1)
@@ -296,7 +305,7 @@ class DunkEngine:
             eff_tot = (val["combined_rtg"] / 100.0) * val["expected_pace"]
             res_tot = val["actual_total"] - (best_w * eff_tot + (1 - best_w) * ml_tot)
 
-            v_num = float(self.state.get("version", "DUNK-IA v2.2").split("v")[-1]) + 0.1
+            v_num = float(self.state.get("version", "DUNK-IA v2.3").split("v")[-1]) + 0.1
             self.state["version"] = f"DUNK-IA v{v_num:.1f}"
             self.state["weight_efficiency"] = best_w
             self.state["weight_ml"] = round(1.0 - best_w, 2)
@@ -316,11 +325,11 @@ class DunkEngine:
             self._save_state()
 
     def _is_chronic_injury(self, item: dict, threshold_days: int = 14) -> bool:
-        date_str = item.get("date") or item.get("details", {}).get("returnDate")
-        if not date_str or not item.get("date"):
+        date_str = item.get("date")
+        if not date_str:
             return False
         try:
-            inj_dt = datetime.fromisoformat(str(item["date"]).replace("Z", "+00:00"))
+            inj_dt = datetime.fromisoformat(str(date_str).replace("Z", "+00:00"))
             days_out = (datetime.now(timezone.utc) - inj_dt).days
             return days_out > threshold_days
         except Exception:
@@ -411,6 +420,58 @@ class DunkEngine:
         except Exception as e:
             print(f"[WARN] NBA News: {e}")
 
+    def _compute_fatigue_profile(self, team_abbr: str, is_away_today: bool) -> dict:
+        tz_mx = timezone(timedelta(hours=-6))
+        today_date = datetime.now(tz_mx).date()
+        entries = self.recent_schedule_log.get(team_abbr, [])
+
+        is_b2b = team_abbr in self.yesterday_teams
+        games_last_3_days = 0
+        consecutive_away = 1 if is_away_today else 0
+
+        for item in reversed(entries):
+            try:
+                g_dt = datetime.strptime(item["date"][:10], "%Y-%m-%d").date()
+                diff = (today_date - g_dt).days
+                if diff == 1:
+                    is_b2b = True
+                if 1 <= diff <= 3:
+                    games_last_3_days += 1
+            except Exception:
+                continue
+
+        if is_away_today:
+            for item in reversed(entries):
+                if item.get("away"):
+                    consecutive_away += 1
+                else:
+                    break
+
+        is_3in4 = games_last_3_days >= 2
+        is_long_road = is_away_today and consecutive_away >= 3
+
+        pts_penalty = 0.0
+        tags = []
+        if is_3in4:
+            pts_penalty -= 2.6
+            tags.append("3-in-4 Nights")
+        elif is_b2b:
+            pts_penalty -= 1.8
+            tags.append("Back-to-Back")
+
+        if is_long_road:
+            pts_penalty -= 1.1
+            tags.append(f"Gira Visita #{consecutive_away}")
+
+        return {
+            "is_b2b": is_b2b,
+            "is_3in4": is_3in4,
+            "is_long_road": is_long_road,
+            "consecutive_away": consecutive_away,
+            "pts_adj": round(pts_penalty, 2),
+            "label": " · ".join(tags) if tags else "Descanso normal",
+        }
+
     def simulate_matchup(
         self,
         away_team: str,
@@ -432,17 +493,27 @@ class DunkEngine:
         h_inj_pts = min(6.5, sum(x["impact_pts"] for x in h_inj_list) * 0.65)
         a_inj_pts = min(6.5, sum(x["impact_pts"] for x in a_inj_list) * 0.65)
 
-        h_b2b = -1.8 if home_team in self.yesterday_teams else 0.0
-        a_b2b = -1.8 if away_team in self.yesterday_teams else 0.0
+        h_fat = self._compute_fatigue_profile(home_team, is_away_today=False)
+        a_fat = self._compute_fatigue_profile(away_team, is_away_today=True)
+        h_fat_pts = h_fat["pts_adj"]
+        a_fat_pts = a_fat["pts_adj"]
 
         exp_pace = (hs["pace"] + as_["pace"]) / 2.0
+        if h_fat["is_3in4"] or a_fat["is_3in4"]:
+            exp_pace -= 0.9
+
         league_ortg = (self.league_avg_ppg / 98.5) * 100.0
         h_proj_rtg = hs["ortg"] + as_["drtg"] - league_ortg
         a_proj_rtg = as_["ortg"] + hs["drtg"] - league_ortg
 
-        hca = 0.0 if neutral_site else float(self.state.get("hca_points", 2.4))
-        eff_home_pts = (h_proj_rtg / 100.0) * exp_pace + (hca / 2.0) - h_inj_pts + h_b2b + custom_adj_home
-        eff_away_pts = (a_proj_rtg / 100.0) * exp_pace - (hca / 2.0) - a_inj_pts + a_b2b + custom_adj_away
+        base_hca = 0.0 if neutral_site else float(self.state.get("hca_points", 2.4))
+        altitude_bonus = 0.0
+        if not neutral_site and home_team in ALTITUDE_TEAMS and away_team not in ALTITUDE_TEAMS:
+            altitude_bonus = 1.85 if (a_fat["is_b2b"] or a_fat["is_3in4"]) else 1.35
+        hca = base_hca + altitude_bonus
+
+        eff_home_pts = (h_proj_rtg / 100.0) * exp_pace + (hca / 2.0) - h_inj_pts + h_fat_pts + custom_adj_home
+        eff_away_pts = (a_proj_rtg / 100.0) * exp_pace - (hca / 2.0) - a_inj_pts + a_fat_pts + custom_adj_away
 
         eff_margin = eff_home_pts - eff_away_pts
         eff_total = eff_home_pts + eff_away_pts
@@ -456,8 +527,8 @@ class DunkEngine:
                 "expected_pace": exp_pace,
                 "combined_rtg": (hs["ortg"] + as_["drtg"] + as_["ortg"] + hs["drtg"]) / 2.0,
             }])
-            ml_margin = float(self.model_spread.predict(X_p)[0]) - h_inj_pts + a_inj_pts + h_b2b - a_b2b + custom_adj_home - custom_adj_away
-            ml_total = float(self.model_total.predict(X_p)[0]) - (h_inj_pts + a_inj_pts) * 0.5 + custom_adj_home + custom_adj_away
+            ml_margin = float(self.model_spread.predict(X_p)[0]) + altitude_bonus - h_inj_pts + a_inj_pts + h_fat_pts - a_fat_pts + custom_adj_home - custom_adj_away
+            ml_total = float(self.model_total.predict(X_p)[0]) - (h_inj_pts + a_inj_pts) * 0.5 + (h_fat_pts + a_fat_pts) * 0.65 + custom_adj_home + custom_adj_away
         else:
             ml_margin = eff_margin
             ml_total = eff_total
@@ -525,8 +596,11 @@ class DunkEngine:
             "prob_away_cover": round(prob_away_cover * 100, 2),
             "prob_over": round(prob_over * 100, 2),
             "prob_under": round(prob_under * 100, 2),
-            "home_b2b": home_team in self.yesterday_teams,
-            "away_b2b": away_team in self.yesterday_teams,
+            "home_b2b": h_fat["is_b2b"],
+            "away_b2b": a_fat["is_b2b"],
+            "home_fatigue": h_fat,
+            "away_fatigue": a_fat,
+            "altitude_bonus": round(altitude_bonus, 2),
             "home_injury_pts": round(h_inj_pts, 1),
             "away_injury_pts": round(a_inj_pts, 1),
             "home_injuries_top": [
