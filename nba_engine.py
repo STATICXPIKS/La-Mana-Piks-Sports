@@ -89,13 +89,16 @@ class DunkEngine:
         self.league_avg_ppg = 113.5
 
     def _load_json(self, path, default):
+        merged = dict(default)
         if os.path.exists(path):
             try:
                 with open(path, "r") as f:
-                    return json.load(f)
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        merged.update(loaded)
             except Exception:
                 pass
-        return default
+        return merged
 
     def _save_state(self):
         with open(NBA_STATE_FILE, "w") as f:
@@ -158,7 +161,6 @@ class DunkEngine:
                 }
 
         hist_games = []
-        # Descargar calendario jugado por equipo (1 sola llamada por equipo, rápido y sin bloqueos)
         for abbr in NBA_TEAMS:
             slug = ESPN_NBA_SLUGS.get(abbr, abbr.lower())
             try:
@@ -206,6 +208,7 @@ class DunkEngine:
                 real_hca = float((non_neutral["home_score"] - non_neutral["away_score"]).mean())
                 self.state["hca_points"] = round(float(np.clip(real_hca, 1.5, 3.6)), 2)
 
+        hca_pts = float(self.state.get("hca_points", 2.4))
         elo = {t: 1500.0 for t in NBA_TEAMS}
         elo_rows = []
         last5_map = {t: [] for t in NBA_TEAMS}
@@ -216,7 +219,7 @@ class DunkEngine:
             last5_map[a].append({"opp": h, "score": f"{as_i}-{hs_i}", "res": "W" if as_i > hs_i else "L"})
 
             elo_rows.append({"game_id": row["game_id"], "home_elo_pre": elo[h], "away_elo_pre": elo[a]})
-            hfa_elo = 0.0 if row["neutral"] == 1 else (self.state["hfa_points"] * 28.0)
+            hfa_elo = 0.0 if row["neutral"] == 1 else (hca_pts * 28.0)
             exp_h = 1.0 / (1.0 + 10.0 ** ((elo[a] - (elo[h] + hfa_elo)) / 400.0))
             margin = hs_i - as_i
             act_h = 1.0 if margin > 0 else 0.0
@@ -263,9 +266,10 @@ class DunkEngine:
 
         val = df_ml.tail(80).copy()
         if len(val) >= 25:
+            hca_pts = float(self.state.get("hca_points", 2.4))
             ml_sp = self.model_spread.predict(val[features])
-            eff_sp = (val["elo_diff"] / 28.0) + self.state["hca_points"] + (val["net_rtg_diff"] * 0.45)
-            best_w = self.state["weight_efficiency"]
+            eff_sp = (val["elo_diff"] / 28.0) + hca_pts + (val["net_rtg_diff"] * 0.45)
+            best_w = float(self.state.get("weight_efficiency", 0.58))
             best_mae = 999.0
             for w in np.linspace(0.40, 0.80, 9):
                 mae = mean_absolute_error(val["actual_margin"], w * eff_sp + (1 - w) * ml_sp)
@@ -278,7 +282,7 @@ class DunkEngine:
             eff_tot = (val["combined_rtg"] / 100.0) * val["expected_pace"]
             res_tot = val["actual_total"] - (best_w * eff_tot + (1 - best_w) * ml_tot)
 
-            v_num = float(self.state["version"].split("v")[-1]) + 0.1
+            v_num = float(self.state.get("version", "DUNK-IA v2.2").split("v")[-1]) + 0.1
             self.state["version"] = f"DUNK-IA v{v_num:.1f}"
             self.state["weight_efficiency"] = best_w
             self.state["weight_ml"] = round(1.0 - best_w, 2)
@@ -287,7 +291,7 @@ class DunkEngine:
             self.state["std_spread"] = round(float(np.clip(np.std(res_sp), 10.2, 13.5)), 2)
             self.state["std_total"] = round(float(np.clip(np.std(res_tot), 12.5, 16.0)), 2)
             self.state["last_calibrated"] = datetime.now(timezone.utc).isoformat()
-            self.state["calibration_log"].append({
+            self.state.setdefault("calibration_log", []).append({
                 "timestamp": self.state["last_calibrated"],
                 "version": self.state["version"],
                 "w_struct": self.state["weight_efficiency"],
@@ -360,7 +364,7 @@ class DunkEngine:
         h_proj_rtg = hs["ortg"] + as_["drtg"] - league_ortg
         a_proj_rtg = as_["ortg"] + hs["drtg"] - league_ortg
 
-        hca = 0.0 if neutral_site else self.state["hca_points"]
+        hca = 0.0 if neutral_site else float(self.state.get("hca_points", 2.4))
         eff_home_pts = (h_proj_rtg / 100.0) * exp_pace + (hca / 2.0) - h_inj_pts + h_b2b + custom_adj_home
         eff_away_pts = (a_proj_rtg / 100.0) * exp_pace - (hca / 2.0) - a_inj_pts + a_b2b + custom_adj_away
 
@@ -382,8 +386,8 @@ class DunkEngine:
             ml_margin = eff_margin
             ml_total = eff_total
 
-        w_e = self.state["weight_efficiency"]
-        w_m = self.state["weight_ml"]
+        w_e = float(self.state.get("weight_efficiency", 0.58))
+        w_m = float(self.state.get("weight_ml", 0.42))
         raw_margin = (w_e * eff_margin) + (w_m * ml_margin)
         raw_total = (w_e * eff_total) + (w_m * ml_total)
 
@@ -401,8 +405,8 @@ class DunkEngine:
         proj_away_pts = round((proj_total - proj_margin) / 2.0, 1)
 
         rng = np.random.default_rng(abs(hash(seed_id)) % (2**32) if seed_id else None)
-        sim_margins = rng.normal(loc=proj_margin, scale=self.state["std_spread"], size=25000)
-        sim_totals = rng.normal(loc=proj_total, scale=self.state["std_total"], size=25000)
+        sim_margins = rng.normal(loc=proj_margin, scale=float(self.state.get("std_spread", 11.4)), size=25000)
+        sim_totals = rng.normal(loc=proj_total, scale=float(self.state.get("std_total", 14.2)), size=25000)
 
         ties = np.abs(sim_margins) < 0.5
         ot_home = rng.random(size=25000) < (0.5 + 0.02 * proj_margin)
