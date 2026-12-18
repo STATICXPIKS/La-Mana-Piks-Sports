@@ -801,15 +801,6 @@ class DunkEngine:
             return []
 
         now_utc = datetime.now(timezone.utc)
-        kickoffs = []
-        for ev in events:
-            try:
-                kickoffs.append(datetime.fromisoformat(ev["date"].replace("Z", "+00:00")))
-            except Exception:
-                pass
-        first_kickoff = min(kickoffs) if kickoffs else now_utc
-        should_lock_day = now_utc >= (first_kickoff - timedelta(hours=4))
-
         pre_events = [e for e in events if e["competitions"][0]["status"]["type"]["state"] == "pre"]
         odds_api_map = self.odds_provider.get_sport_odds_map("nba", has_upcoming_games=len(pre_events) > 0)
 
@@ -832,6 +823,12 @@ class DunkEngine:
             if "cup" in comp_label.lower():
                 comp_label = "EMIRATES NBA CUP"
 
+            try:
+                ev_kickoff = datetime.fromisoformat(ev["date"].replace("Z", "+00:00"))
+            except Exception:
+                ev_kickoff = now_utc
+            should_lock_game = now_utc >= (ev_kickoff - timedelta(hours=4))
+
             locked = self.vault.get_game("nba", gid, f"{h_abbr}_{a_abbr}")
 
             if st_type in ["in", "post"]:
@@ -849,7 +846,7 @@ class DunkEngine:
                     seal = build_lock_seal(gid, best_pick["label"], best_pick["prob"])
                     sim.update({"odds_source": "Modelo NBA (Reconstruido)", "is_locked": True, **seal})
             else:
-                if locked and should_lock_day and "Reconstruido" not in locked.get("simulation", {}).get("odds_source", ""):
+                if locked and should_lock_game and "Reconstruido" not in locked.get("simulation", {}).get("odds_source", ""):
                     sim = locked["simulation"]
                     best_pick = locked["best_pick"]
                     if not sim.get("lock_hash"):
@@ -874,11 +871,11 @@ class DunkEngine:
                         "spread_away_odds": api_q.get("spread_away_odds") or espn_fb["spread_away_odds"],
                         "over_odds": api_q.get("over_odds") or espn_fb["over_odds"],
                         "under_odds": api_q.get("under_odds") or espn_fb["under_odds"],
-                        "is_locked": should_lock_day,
+                        "is_locked": should_lock_game,
                     })
                     best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
 
-                    if should_lock_day:
+                    if should_lock_game:
                         seal = build_lock_seal(gid, best_pick["label"], best_pick["prob"])
                         sim.update(seal)
                         self.vault.save_game("nba", gid, {"simulation": sim, "best_pick": best_pick}, flush=False)
