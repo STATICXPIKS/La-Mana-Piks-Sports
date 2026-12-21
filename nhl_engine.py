@@ -953,6 +953,7 @@ class FrostEngine:
 
         if vault_dirty:
             self.vault.flush()
+        out.sort(key=lambda g: g.get("kickoff", ""))
         return out
 
     def _get_teams_played_on_date(self, date_yyyymmdd: str) -> set:
