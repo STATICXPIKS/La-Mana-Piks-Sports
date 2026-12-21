@@ -1167,6 +1167,7 @@ class BlitzEngine:
 
         if vault_dirty:
             self.vault.flush()
+        out.sort(key=lambda g: g.get("kickoff", ""))
         return out
 
     def sync_live_schedule_and_audit(self):
