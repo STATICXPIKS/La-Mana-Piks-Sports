@@ -27,6 +27,7 @@ class FrostPropsEngine:
         })
         self.daily_top3 = []
         self.all_candidates = []
+        self.by_game = {}
         self.audit_days = []
         self.summary_record = {"wins": 0, "losses": 0, "pushes": 0, "total": 0, "win_rate": 0.0}
 
@@ -93,10 +94,14 @@ class FrostPropsEngine:
         except Exception:
             return []
 
-    def _estimate_fair_over_odds(self, prob: float) -> float:
-        """Convierte probabilidad real a cuota decimal de referencia con vig de mercado (~6%)."""
-        imp = min(0.92, max(0.15, prob))
-        return round(max(1.10, (1.0 / imp) * 0.94), 2)
+    def _estimate_market_over_odds(self, base_lam: float, line: float) -> float:
+        """
+        Estima la cuota de apertura del casino basada en el promedio base del jugador
+        (antes de aplicar ventaja de rival, portero suplente y B2B).
+        """
+        mkt_prob = _poisson_over_prob(max(0.05, base_lam), line)
+        imp = min(0.90, max(0.20, mkt_prob))
+        return round(max(1.20, (1.0 / imp) * 0.94), 2)
 
     def _eval_game_props(self, game: dict) -> list:
         sim = game.get("simulation", {})
@@ -132,7 +137,6 @@ class FrostPropsEngine:
 
                 headshot = f"https://assets.nhle.com/mugs/nhl/latest/{sk['player_id']}.png"
 
-                # 60% Temporada + 40% L10 con filtro de regresión a la media si L3 está inflado
                 for market, season_avg, l10_avg, l10_vals, line, label_tpl, use_goalie in [
                     ("SOG", sk["sog_pg"], l10["sog_l10"], l10["sog_list"], 2.5 if sk["sog_pg"] >= 2.6 else 1.5, "Over {line} Tiros (SOG)", False),
                     ("PTS", sk["pts_pg"], l10["pts_l10"], l10["pts_list"], 0.5, "Over {line} Puntos (PTS)", True),
@@ -151,10 +155,11 @@ class FrostPropsEngine:
                     prob_val = _poisson_over_prob(adj_lam, line)
                     prob_pct = round(prob_val * 100.0, 2)
                     hit_rate_l10 = round((sum(1 for v in l10_vals if v > line) / max(len(l10_vals), 1)) * 100.0, 1)
-                    est_odds = self._estimate_fair_over_odds(prob_val)
+                    est_odds = self._estimate_market_over_odds(base_lam, line)
+                    ev_pct = round(((prob_val * est_odds) - 1.0) * 100.0, 2)
 
                     out_props.append({
-                        "game_id": game["game_id"],
+                        "game_id": str(game["game_id"]),
                         "matchup": f"{a_abbr} @ {h_abbr}",
                         "kickoff": game["kickoff"],
                         "player_id": sk["player_id"],
@@ -174,6 +179,7 @@ class FrostPropsEngine:
                         "l10_hit_rate": hit_rate_l10,
                         "prob": prob_pct,
                         "odds": est_odds,
+                        "ev_pct": ev_pct,
                         "status": game["status"],
                         "audit_status": "PENDING",
                     })
@@ -191,28 +197,57 @@ class FrostPropsEngine:
             return "PENDING"
 
     def sync_daily_props(self):
-        """Genera y audita el Top 3 diario de props NHL (>65% y cuota >1.47)."""
+        """
+        - Por partido (self.by_game): 3 mejores props de cada equipo (>=55%, cuota >=1.43).
+        - Top 3 diario (self.daily_top3): >=61%, cuota >=1.45 y EV >= +2.5%.
+        """
         now_mx = datetime.now(timezone(timedelta(hours=-6)))
         today_str = now_mx.strftime("%Y%m%d")
         today_label = now_mx.strftime("%d %b").upper()
 
         today_games = [g for g in (self.nhl.upcoming_games or []) if g.get("date_str") == today_str]
         all_cands = []
+        by_game = {}
+
         for g in today_games:
-            all_cands.extend(self._eval_game_props(g))
+            gid = str(g["game_id"])
+            g_props = self._eval_game_props(g)
+            all_cands.extend(g_props)
 
-        self.all_candidates = sorted(all_cands, key=lambda x: x["prob"], reverse=True)
+            h_abbr = g["home_team"]
+            a_abbr = g["away_team"]
 
-        # Regla estricta: solo Over, > 65% de probabilidad, cuota > 1.47 y Top 3 diario
+            def pick_team_top3(team_code):
+                pool = [
+                    p for p in g_props
+                    if p["team"] == team_code and p["prob"] >= 55.0 and p["odds"] >= 1.43
+                ]
+                if not pool:
+                    pool = [p for p in g_props if p["team"] == team_code]
+                pool.sort(key=lambda x: (x["prob"] * 0.65 + max(x.get("ev_pct", 0), 0) * 1.8), reverse=True)
+                return pool[:3]
+
+            by_game[gid] = {
+                "home_team": h_abbr,
+                "away_team": a_abbr,
+                "home_props": pick_team_top3(h_abbr),
+                "away_props": pick_team_top3(a_abbr),
+            }
+
+        self.by_game = by_game
+        self.all_candidates = sorted(all_cands, key=lambda x: (x["prob"], x.get("ev_pct", 0)), reverse=True)
+
+        # Filtro estricto Top 3 diario: >= 61%, cuota >= 1.45 y EV >= +2.5%
         eligible = [
             p for p in self.all_candidates
-            if p["prob"] > 65.0 and p["odds"] > 1.47
+            if p["prob"] >= 61.0 and p["odds"] >= 1.45 and p.get("ev_pct", -99.0) >= 2.5
         ]
-        # Respaldo de consistencia: priorizar por prob * 0.70 + l10_hit_rate * 0.30
-        eligible.sort(key=lambda x: (x["prob"] * 0.70 + x["l10_hit_rate"] * 0.30), reverse=True)
+        eligible.sort(
+            key=lambda x: (x["prob"] * 0.55 + x.get("ev_pct", 0) * 2.0 + x["l10_hit_rate"] * 0.15),
+            reverse=True,
+        )
         self.daily_top3 = eligible[:3]
 
-        # Guardar snapshot independiente en Supabase bajo sport="nhl_props"
         if self.daily_top3:
             self.vault.save_period_snapshot("nhl_props", today_str, {
                 "date_key": today_str,
