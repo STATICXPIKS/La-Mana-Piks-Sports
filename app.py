@@ -6,10 +6,12 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from nfl_engine import BlitzEngine
 from nhl_engine import FrostEngine
 from nba_engine import DunkEngine
+from nhl_props_engine import FrostPropsEngine
 
 nfl = BlitzEngine()
 nhl = FrostEngine()
 nba = DunkEngine()
+nhl_props = FrostPropsEngine(nhl)
 scheduler = BackgroundScheduler()
 is_warming_up = False
 
@@ -17,6 +19,7 @@ is_warming_up = False
 def sync_all_sports():
     nfl.sync_live_schedule_and_audit()
     nhl.sync_live_schedule_and_audit()
+    nhl_props.sync_daily_props()
     nba.sync_live_schedule_and_audit()
 
 
@@ -28,6 +31,7 @@ def retrain_all_sports():
     try:
         nfl.run_full_pipeline()
         nhl.run_full_pipeline()
+        nhl_props.sync_daily_props()
         nba.run_full_pipeline()
     finally:
         is_warming_up = False
@@ -121,6 +125,19 @@ def get_nhl_dashboard():
         "teams": teams_sorted,
         "injuries": nhl.injuries,
         "news": nhl.news,
+        "props_top3": nhl_props.daily_top3,
+        "props_record": nhl_props.summary_record,
+    }
+
+
+@app.get("/api/nhl/props")
+def get_nhl_props():
+    return {
+        "ready": len(nhl_props.daily_top3) > 0 or len(nhl_props.all_candidates) > 0,
+        "top3": nhl_props.daily_top3,
+        "candidates": nhl_props.all_candidates[:20],
+        "record": nhl_props.summary_record,
+        "audit_days": nhl_props.audit_days,
     }
 
 
@@ -140,6 +157,7 @@ def simulate_nhl(
 @app.post("/api/nhl/recalibrate")
 def recalibrate_nhl():
     nhl.run_full_pipeline()
+    nhl_props.sync_daily_props()
     return {"status": "RECALIBRATED", "state": nhl.state}
 
 
