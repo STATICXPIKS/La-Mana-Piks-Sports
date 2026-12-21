@@ -85,7 +85,7 @@ def build_lock_seal(game_id: str, pick_label: str, prob: float) -> dict:
 class DunkEngine:
     def __init__(self):
         self.state = self._load_json(NBA_STATE_FILE, {
-            "version": "DUNK-IA v2.7",
+            "version": "DUNK-IA v2.8",
             "weight_efficiency": 0.72,
             "weight_ml": 0.28,
             "hca_points": 2.4,
@@ -109,6 +109,7 @@ class DunkEngine:
         self.vault = SeasonVault()
         self.odds_provider = OddsProvider()
         self.team_stats = {}
+        self.player_impact_map = {}
         self.elo_ratings = {t: 1500.0 for t in NBA_TEAMS}
         self.model_spread = None
         self.model_total = None
@@ -136,6 +137,48 @@ class DunkEngine:
     def _save_state(self):
         with open(NBA_STATE_FILE, "w") as f:
             json.dump(self.state, f, indent=2)
+
+    def fetch_player_stats_map(self):
+        """Obtiene PPG y MPG reales de jugadores NBA para calcular impacto individual real."""
+        impacts = {}
+        try:
+            url = (
+                "https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/"
+                "statistics/byathlete?region=us&lang=en&contentorigin=espn&isqualified=false"
+                "&page=1&limit=450&sort=offensive.avgPoints:desc"
+            )
+            r = self.http.get(url, timeout=10)
+            if r.status_code == 200:
+                data = r.json()
+                for ath_entry in data.get("athletes", []):
+                    ath = ath_entry.get("athlete", {})
+                    name = str(ath.get("displayName") or ath.get("fullName") or "").strip().lower()
+                    if not name:
+                        continue
+                    ppg = 0.0
+                    mpg = 0.0
+                    for cat in ath_entry.get("categories", []):
+                        c_name = str(cat.get("name", "")).lower()
+                        vals = cat.get("values", [])
+                        if c_name == "offensive" and vals:
+                            try:
+                                ppg = float(vals[0])
+                            except Exception:
+                                pass
+                        elif c_name == "general" and vals:
+                            try:
+                                mpg = float(vals[0])
+                            except Exception:
+                                pass
+                    # Impacto real combinado: producción (PPG) + carga de minutos (MPG)
+                    # Estrella (28 PPG, 35 min) -> ~3.8 pts | Rol (12 PPG, 22 min) -> ~1.5 pts | Banca (4 PPG, 9 min) -> ~0.3 pts
+                    raw_imp = (ppg * 0.11) + (max(mpg - 8.0, 0.0) * 0.04)
+                    impacts[name] = round(float(np.clip(raw_imp, 0.15, 4.50)), 2)
+        except Exception as e:
+            print(f"[WARN] NBA Player Stats (PPG/MPG): {e}")
+        self.player_impact_map = impacts
+        if impacts:
+            print(f"[DUNK-IA] Métricas individuales reales cargadas para {len(impacts)} jugadores NBA.")
 
     def fetch_nba_standings_and_history(self):
         print("[DUNK-IA] Sincronizando estadísticas reales NBA 2025-26 y 2026-27...")
@@ -323,7 +366,7 @@ class DunkEngine:
             eff_tot = (val["combined_rtg"] / 100.0) * val["expected_pace"]
             res_tot = val["actual_total"] - (best_w * eff_tot + (1 - best_w) * ml_tot)
 
-            v_num = float(self.state.get("version", "DUNK-IA v2.7").split("v")[-1]) + 0.1
+            v_num = float(self.state.get("version", "DUNK-IA v2.8").split("v")[-1]) + 0.1
             self.state["version"] = f"DUNK-IA v{v_num:.1f}"
             self.state["weight_efficiency"] = best_w
             self.state["weight_ml"] = round(1.0 - best_w, 2)
@@ -357,23 +400,32 @@ class DunkEngine:
         status = str(item.get("status", "Day-To-Day"))
         status_low = status.lower()
         if any(k in status_low for k in ["out", "suspension"]):
-            impact = 2.6
+            mult = 1.0
         elif "doubtful" in status_low:
-            impact = 1.5
+            mult = 0.60
         elif any(k in status_low for k in ["day-to-day", "questionable", "probable"]):
-            impact = 0.55
+            mult = 0.22
         else:
             return None
-
-        chronic = self._is_chronic_injury(item, threshold_days=14)
-        if chronic:
-            impact = round(impact * 0.20, 2)
 
         athlete = item.get("athlete", {})
         pos = athlete.get("position", {}).get("abbreviation", "") if isinstance(athlete.get("position"), dict) else ""
         name = athlete.get("displayName") or athlete.get("fullName") or ""
         if not name:
             return None
+
+        # Impacto real desde PPG / MPG de la temporada (sin constante fija de 2.6)
+        name_low = name.strip().lower()
+        real_base = self.player_impact_map.get(name_low)
+        if real_base is None and name_low:
+            last_name = name_low.split()[-1]
+            matches = [v for k, v in self.player_impact_map.items() if last_name and k.endswith(last_name)]
+            real_base = matches[0] if matches else 0.25
+
+        impact = round(real_base * mult, 2)
+        chronic = self._is_chronic_injury(item, threshold_days=14)
+        if chronic:
+            impact = round(impact * 0.20, 2)
 
         ath_id = str(athlete.get("id", "") or "")
         if not ath_id and isinstance(athlete.get("links"), list):
@@ -532,8 +584,8 @@ class DunkEngine:
 
         h_inj_list = self.injuries.get(home_team, [])
         a_inj_list = self.injuries.get(away_team, [])
-        h_inj_pts = min(5.0, sum(x["impact_pts"] for x in h_inj_list) * 0.50)
-        a_inj_pts = min(5.0, sum(x["impact_pts"] for x in a_inj_list) * 0.50)
+        h_inj_pts = min(5.5, sum(x["impact_pts"] for x in h_inj_list) * 0.55)
+        a_inj_pts = min(5.5, sum(x["impact_pts"] for x in a_inj_list) * 0.55)
 
         h_fat = self._compute_fatigue_profile(home_team, is_away_today=False, game_date_iso=game_date_iso)
         a_fat = self._compute_fatigue_profile(away_team, is_away_today=True, game_date_iso=game_date_iso)
@@ -696,7 +748,7 @@ class DunkEngine:
 
         def alt_odds(base_odds: float, cushion_pts: float) -> float:
             base = base_odds or 1.91
-            return round(max(1.50, base - (cushion_pts * 0.11)), 2)
+            return round(max(1.47, base - (cushion_pts * 0.11)), 2)
 
         sp_h_odds = sim.get("spread_home_odds") or 1.91
         sp_a_odds = sim.get("spread_away_odds") or 1.91
@@ -712,15 +764,15 @@ class DunkEngine:
             alt_pen = 3.2 if "Alt" in c.get("label", "") else 0.0
             return (c["prob"] * 0.55) + (max(c["edge"], 0.0) * 2.1) - alt_pen
 
-        # ---- 1) MEJOR MONEYLINE (solo si paga >= 1.50) ----
+        # ---- 1) MEJOR MONEYLINE (solo si paga >= 1.47) ----
         ml_cands = []
-        if ml_h_odds and float(ml_h_odds) >= 1.50:
+        if ml_h_odds and float(ml_h_odds) >= 1.47:
             ml_cands.append({
                 "market": "ML", "side": home, "label": f"{home} gana (ML)",
                 "prob": sim["prob_home_win"], "odds": float(ml_h_odds),
                 "edge": calc_ev(sim["prob_home_win"], float(ml_h_odds), ml_imp_h),
             })
-        if ml_a_odds and float(ml_a_odds) >= 1.50:
+        if ml_a_odds and float(ml_a_odds) >= 1.47:
             ml_cands.append({
                 "market": "ML", "side": away, "label": f"{away} gana (ML)",
                 "prob": sim["prob_away_win"], "odds": float(ml_a_odds),
@@ -741,7 +793,7 @@ class DunkEngine:
                 oh = sp_h_odds if is_base else alt_odds(sp_h_odds, abs(lh - sp_h))
                 tag = "" if is_base else " Alt"
                 ph = p_home_sp(lh)
-                if oh >= 1.50:
+                if oh >= 1.47:
                     sp_cands.append({
                         "market": "SPREAD", "side": home, "line": lh,
                         "label": f"{home} {lh:+g} (Spread{tag})",
@@ -754,7 +806,7 @@ class DunkEngine:
                 oa = sp_a_odds if is_base else alt_odds(sp_a_odds, abs(la - sp_a))
                 tag = "" if is_base else " Alt"
                 pa = p_away_sp(la)
-                if oa >= 1.50:
+                if oa >= 1.47:
                     sp_cands.append({
                         "market": "SPREAD", "side": away, "line": la,
                         "label": f"{away} {la:+g} (Spread{tag})",
@@ -775,7 +827,7 @@ class DunkEngine:
                 o_ov = ov_odds if is_base else alt_odds(ov_odds, abs(tot_line - l_ov))
                 tag = "" if is_base else " Alt"
                 pov = p_over_tot(l_ov)
-                if o_ov >= 1.50:
+                if o_ov >= 1.47:
                     tot_cands.append({
                         "market": "TOTAL", "side": "OVER", "line": l_ov,
                         "label": f"Over {l_ov} Pts{tag}",
@@ -788,7 +840,7 @@ class DunkEngine:
                 o_un = un_odds if is_base else alt_odds(un_odds, abs(l_un - tot_line))
                 tag = "" if is_base else " Alt"
                 pun = p_under_tot(l_un)
-                if o_un >= 1.50:
+                if o_un >= 1.47:
                     tot_cands.append({
                         "market": "TOTAL", "side": "UNDER", "line": l_un,
                         "label": f"Under {l_un} Pts{tag}",
@@ -797,11 +849,11 @@ class DunkEngine:
 
         # Unir los 3 mercados y elegir el mejor por puntaje justo
         all_cands = ml_cands + sp_cands + tot_cands
-        viable = [c for c in all_cands if c["prob"] >= 58.0 and (not c["odds"] or float(c["odds"]) >= 1.50)]
+        viable = [c for c in all_cands if c["prob"] >= 58.0 and (not c["odds"] or float(c["odds"]) >= 1.47)]
         if viable:
             return max(viable, key=rank_score)
 
-        fallback_pool = [c for c in all_cands if not c["odds"] or float(c["odds"]) >= 1.50] or all_cands
+        fallback_pool = [c for c in all_cands if not c["odds"] or float(c["odds"]) >= 1.47] or all_cands
         return max(fallback_pool, key=lambda x: x["prob"])
 
     def _eval_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
@@ -1109,6 +1161,7 @@ class DunkEngine:
             traceback.print_exc()
 
     def run_full_pipeline(self):
+        self.fetch_player_stats_map()
         hist = self.fetch_nba_standings_and_history()
         self.train_and_recalibrate(hist)
         self.fetch_injuries_and_news()
