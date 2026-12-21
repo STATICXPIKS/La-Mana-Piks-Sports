@@ -31,7 +31,7 @@ class FrostPropsEngine:
         self.summary_record = {"wins": 0, "losses": 0, "pushes": 0, "total": 0, "win_rate": 0.0}
 
     def _fetch_skater_l10(self, player_id: int) -> dict | None:
-        """Obtiene últimos 10 juegos reales desde NHL API para SOG, PTS, G y TOI."""
+        """Obtiene últimos 10 juegos reales desde NHL API para SOG, PTS y G."""
         try:
             url = f"https://api-web.nhle.com/v1/player/{player_id}/game-log/now"
             r = self.http.get(url, timeout=6)
@@ -121,11 +121,16 @@ class FrostPropsEngine:
             f_goalie = float(np.clip(1.0 + ((0.905 - opp_sv) * 4.5), 0.90, 1.16))
             f_b2b = (1.06 if opp_is_b2b else 1.0) * (0.95 if own_is_b2b else 1.0)
 
+            team_logo = game.get("home_logo", "") if side == "home" else game.get("away_logo", "")
+            team_name = self.nhl.team_stats.get(team_abbr, {}).get("name", team_abbr)
+
             skaters = self._fetch_team_top_skaters(team_abbr)
             for sk in skaters:
                 l10 = self._fetch_skater_l10(sk["player_id"])
                 if not l10:
                     continue
+
+                headshot = f"https://assets.nhle.com/mugs/nhl/latest/{sk['player_id']}.png"
 
                 # 60% Temporada + 40% L10 con filtro de regresión a la media si L3 está inflado
                 for market, season_avg, l10_avg, l10_vals, line, label_tpl, use_goalie in [
@@ -134,7 +139,7 @@ class FrostPropsEngine:
                     ("G", sk["g_pg"], l10["g_l10"], l10["g_list"], 0.5, "Over {line} Goles (G)", True),
                 ]:
                     base_lam = (0.60 * season_avg) + (0.40 * l10_avg)
-                    # Regresión a la media: si los últimos 3 juegos están > 35% arriba del promedio anual, penalizar exceso
+                    # Regresión a la media: si L3 > 135% del promedio anual, penalizar exceso; si < 65%, leve rebote
                     l3_avg = float(np.mean(l10_vals[:3])) if len(l10_vals) >= 3 else l10_avg
                     f_reg = 0.92 if (season_avg > 0 and l3_avg > season_avg * 1.35) else (1.03 if (season_avg > 0 and l3_avg < season_avg * 0.65) else 1.0)
 
@@ -154,7 +159,10 @@ class FrostPropsEngine:
                         "kickoff": game["kickoff"],
                         "player_id": sk["player_id"],
                         "player": sk["player"],
+                        "headshot": headshot,
                         "team": team_abbr,
+                        "team_name": team_name,
+                        "team_logo": team_logo,
                         "opp": opp_abbr,
                         "pos": sk["pos"],
                         "market": market,
@@ -200,7 +208,7 @@ class FrostPropsEngine:
             p for p in self.all_candidates
             if p["prob"] > 65.0 and p["odds"] > 1.47
         ]
-        # Respaldo de consistencia si hay varios: priorizar por prob * 0.7 + l10_hit_rate * 0.3
+        # Respaldo de consistencia: priorizar por prob * 0.70 + l10_hit_rate * 0.30
         eligible.sort(key=lambda x: (x["prob"] * 0.70 + x["l10_hit_rate"] * 0.30), reverse=True)
         self.daily_top3 = eligible[:3]
 
