@@ -54,6 +54,17 @@ def norm_abbr(abbr: str) -> str:
     return mapping.get(str(abbr).upper(), str(abbr).upper())
 
 
+def _to_hook_half(val: float, push_up: bool = True) -> float:
+    """Convierte un número entero (ej. +3, +7, +14) en medio punto (.5) para evitar PUSH."""
+    if abs(val - round(val)) < 1e-6:
+        return round(val + (0.5 if push_up else -0.5), 1)
+    return round(val, 1)
+
+
+def _normal_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
 def build_lock_seal(game_id: str, pick_label: str, prob: float) -> dict:
     tz_mx = timezone(timedelta(hours=-6))
     now_mx = datetime.now(tz_mx)
@@ -70,9 +81,9 @@ def build_lock_seal(game_id: str, pick_label: str, prob: float) -> dict:
 class BlitzEngine:
     def __init__(self):
         self.state = self._load_json(NFL_STATE_FILE, {
-            "version": "BLITZ-IA v2.2",
-            "weight_structural": 0.60,
-            "weight_ml": 0.40,
+            "version": "BLITZ-IA v2.4",
+            "weight_structural": 0.72,
+            "weight_ml": 0.28,
             "hfa_points": 1.85,
             "std_spread": 13.4,
             "std_total": 13.8,
@@ -81,6 +92,11 @@ class BlitzEngine:
             "last_calibrated": datetime.now(timezone.utc).isoformat(),
             "calibration_log": [],
         })
+        # Garantizar tope máximo de LightGBM al 30% (mínimo 70% estructural)
+        if float(self.state.get("weight_ml", 0.28)) > 0.30:
+            self.state["weight_ml"] = 0.30
+            self.state["weight_structural"] = 0.70
+
         self.http = requests.Session()
         self.http.headers.update({
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -300,9 +316,11 @@ class BlitzEngine:
             hfa_pts = float(self.state.get("hfa_points", 1.85))
             ml_pred_spread = self.model_spread.predict(val_df[features])
             struct_pred_spread = (val_df["elo_diff"] / 25.0) + hfa_pts + (val_df["off_epa_diff"] + val_df["def_epa_diff"]) * 12.0
-            best_w = float(self.state.get("weight_structural", 0.60))
+
+            # Límite estricto: LightGBM <= 30%, Estructural >= 70%
+            best_w = 0.72
             best_mae = 999.0
-            for w in np.linspace(0.40, 0.80, 9):
+            for w in np.linspace(0.70, 0.85, 7):
                 blend = w * struct_pred_spread + (1 - w) * ml_pred_spread
                 mae = mean_absolute_error(val_df["actual_margin"], blend)
                 if mae < best_mae:
@@ -314,7 +332,7 @@ class BlitzEngine:
             struct_pred_total = (val_df["combined_pf"] + val_df["combined_pa"]) / 2.0
             residuals_total = val_df["actual_total"] - (best_w * struct_pred_total + (1 - best_w) * ml_pred_total)
 
-            v_num = float(self.state.get("version", "BLITZ-IA v2.2").split("v")[-1]) + 0.1
+            v_num = float(self.state.get("version", "BLITZ-IA v2.4").split("v")[-1]) + 0.1
             self.state["version"] = f"BLITZ-IA v{v_num:.1f}"
             self.state["weight_structural"] = best_w
             self.state["weight_ml"] = round(1.0 - best_w, 2)
@@ -608,8 +626,9 @@ class BlitzEngine:
             ml_margin = struct_margin
             ml_total = struct_total
 
-        w_s = float(self.state.get("weight_structural", 0.60))
-        w_m = float(self.state.get("weight_ml", 0.40))
+        # Garantizar mínimo 70% estructural / máximo 30% LightGBM
+        w_s = max(0.70, float(self.state.get("weight_structural", 0.72)))
+        w_m = round(1.0 - w_s, 2)
         raw_margin = (w_s * struct_margin) + (w_m * ml_margin)
         raw_total = (w_s * struct_total) + (w_m * ml_total)
 
@@ -709,55 +728,119 @@ class BlitzEngine:
             "top_scores": top_scores,
             "edge_spread": round(abs(-proj_margin - line_spread), 1),
             "edge_total": round(abs(proj_total - line_total), 1),
+            "_sim_margins_mean": float(proj_margin),
+            "_sim_margins_std": float(self.state.get("std_spread", 13.4)),
+            "_sim_totals_mean": float(proj_total),
+            "_sim_totals_std": float(self.state.get("std_total", 13.8)),
         }
 
     def _select_best_pick(self, sim: dict, away: str, home: str):
-        sp_h = sim["market_spread"]
+        sp_h = float(sim["market_spread"])
         sp_a = -sp_h
+        tot_line = float(sim["market_total"])
 
-        def calc_ev(prob_pct, dec_odds, fallback_imp):
+        m_mu = float(sim.get("_sim_margins_mean", (sim["proj_home_score"] - sim["proj_away_score"])))
+        m_sd = float(sim.get("_sim_margins_std", 13.4))
+        t_mu = float(sim.get("_sim_totals_mean", sim["proj_total"]))
+        t_sd = float(sim.get("_sim_totals_std", 13.8))
+
+        def p_home_sp(line_val: float) -> float:
+            return round((1.0 - _normal_cdf((-line_val - m_mu) / m_sd)) * 100.0, 2)
+
+        def p_away_sp(line_val: float) -> float:
+            return round(_normal_cdf((line_val - m_mu) / m_sd) * 100.0, 2)
+
+        def p_over_tot(line_val: float) -> float:
+            return round((1.0 - _normal_cdf((line_val - t_mu) / t_sd)) * 100.0, 2)
+
+        def p_under_tot(line_val: float) -> float:
+            return round(_normal_cdf((line_val - t_mu) / t_sd) * 100.0, 2)
+
+        def calc_ev(prob_pct, dec_odds, fallback_imp=52.38):
             if dec_odds and dec_odds > 1.01:
                 return round(((prob_pct / 100.0) * dec_odds - 1.0) * 100.0, 2)
             return round(prob_pct - fallback_imp, 2)
 
+        def alt_odds(base_odds: float, cushion_pts: float) -> float:
+            base = base_odds or 1.91
+            return round(max(1.50, base - (cushion_pts * 0.11)), 2)
+
+        sp_h_odds = sim.get("spread_home_odds") or 1.91
+        sp_a_odds = sim.get("spread_away_odds") or 1.91
+        ov_odds = sim.get("over_odds") or 1.91
+        un_odds = sim.get("under_odds") or 1.91
         ml_imp_h = min(88.0, max(12.0, 50.0 - sp_h * 3.1))
+
         cands = [
             {"market": "ML", "side": home, "label": f"{home} gana (ML)", "prob": sim["prob_home_win"],
              "odds": sim.get("ml_home_odds"), "edge": calc_ev(sim["prob_home_win"], sim.get("ml_home_odds"), ml_imp_h)},
             {"market": "ML", "side": away, "label": f"{away} gana (ML)", "prob": sim["prob_away_win"],
              "odds": sim.get("ml_away_odds"), "edge": calc_ev(sim["prob_away_win"], sim.get("ml_away_odds"), 100.0 - ml_imp_h)},
-            {"market": "SPREAD", "side": home, "label": f"{home} {sp_h:+g} (Spread)", "prob": sim["prob_home_cover"],
-             "odds": sim.get("spread_home_odds"), "edge": calc_ev(sim["prob_home_cover"], sim.get("spread_home_odds"), 52.38)},
-            {"market": "SPREAD", "side": away, "label": f"{away} {sp_a:+g} (Spread)", "prob": sim["prob_away_cover"],
-             "odds": sim.get("spread_away_odds"), "edge": calc_ev(sim["prob_away_cover"], sim.get("spread_away_odds"), 52.38)},
         ]
 
-        if abs(sim["proj_total"] - sim["market_total"]) >= 5.0:
-            cands.extend([
-                {"market": "TOTAL", "side": "OVER", "label": f"Over {sim['market_total']} Pts", "prob": min(73.0, sim["prob_over"]),
-                 "odds": sim.get("over_odds"), "edge": calc_ev(min(73.0, sim["prob_over"]), sim.get("over_odds"), 52.38)},
-                {"market": "TOTAL", "side": "UNDER", "label": f"Under {sim['market_total']} Pts", "prob": min(73.0, sim["prob_under"]),
-                 "odds": sim.get("under_odds"), "edge": calc_ev(min(73.0, sim["prob_under"]), sim.get("under_odds"), 52.38)},
-            ])
+        # Spreads base convertidos a .5 (evita empates exactos como +3, +5, +7, +14) + colchón +1 y +2 pts
+        base_h_hook = _to_hook_half(sp_h, push_up=True)
+        base_a_hook = _to_hook_half(sp_a, push_up=True)
+        for delta in [0.0, 1.0, 2.0]:
+            lh = round(base_h_hook + delta, 1)
+            la = round(base_a_hook + delta, 1)
+            is_base_h = delta == 0.0 and abs(lh - sp_h) < 1e-6
+            is_base_a = delta == 0.0 and abs(la - sp_a) < 1e-6
+            oh = sp_h_odds if is_base_h else alt_odds(sp_h_odds, abs(lh - sp_h))
+            oa = sp_a_odds if is_base_a else alt_odds(sp_a_odds, abs(la - sp_a))
+            tag_h = "" if is_base_h else " Alt"
+            tag_a = "" if is_base_a else " Alt"
+            ph = p_home_sp(lh)
+            pa = p_away_sp(la)
+            cands.append({"market": "SPREAD", "side": home, "line": lh, "label": f"{home} {lh:+g} (Spread{tag_h})",
+                          "prob": ph, "odds": oh, "edge": calc_ev(ph, oh)})
+            cands.append({"market": "SPREAD", "side": away, "line": la, "label": f"{away} {la:+g} (Spread{tag_a})",
+                          "prob": pa, "odds": oa, "edge": calc_ev(pa, oa)})
 
-        viable = [c for c in cands if c["prob"] >= 54.5 and c["edge"] > 1.0 and (not c["odds"] or c["odds"] >= 1.50)]
+        # Totales con .5 y colchón de 2 puntos (Over baja línea, Under sube línea)
+        base_ov = _to_hook_half(tot_line, push_up=False)
+        base_un = _to_hook_half(tot_line, push_up=True)
+        for delta in [0.0, 2.0]:
+            l_ov = round(base_ov - delta, 1)
+            l_un = round(base_un + delta, 1)
+            is_base_ov = delta == 0.0 and abs(l_ov - tot_line) < 1e-6
+            is_base_un = delta == 0.0 and abs(l_un - tot_line) < 1e-6
+            o_ov = ov_odds if is_base_ov else alt_odds(ov_odds, abs(tot_line - l_ov))
+            o_un = un_odds if is_base_un else alt_odds(un_odds, abs(l_un - tot_line))
+            tag_ov = "" if is_base_ov else " Alt"
+            tag_un = "" if is_base_un else " Alt"
+            pov = p_over_tot(l_ov)
+            pun = p_under_tot(l_un)
+            cands.append({"market": "TOTAL", "side": "OVER", "line": l_ov, "label": f"Over {l_ov} Pts{tag_ov}",
+                          "prob": pov, "odds": o_ov, "edge": calc_ev(pov, o_ov)})
+            cands.append({"market": "TOTAL", "side": "UNDER", "line": l_un, "label": f"Under {l_un} Pts{tag_un}",
+                          "prob": pun, "odds": o_un, "edge": calc_ev(pun, o_un)})
+
+        # Regla estricta: priorizar mercados >= 58% y cuota >= 1.50
+        viable = [c for c in cands if c["prob"] >= 58.0 and (not c["odds"] or c["odds"] >= 1.50)]
         if viable:
-            return max(viable, key=lambda x: x["prob"] * 0.65 + x["edge"] * 1.2)
-        return max(cands, key=lambda x: x["prob"])
+            return max(viable, key=lambda x: x["prob"] * 0.72 + max(x["edge"], 0.0) * 1.1)
+
+        fallback_pool = [c for c in cands if not c["odds"] or c["odds"] >= 1.50] or cands
+        return max(fallback_pool, key=lambda x: x["prob"])
 
     def _eval_pick_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
         if status != "post":
             return "PENDING"
         margin = h_score - a_score
         if pick["market"] == "SPREAD":
-            line = sim["market_spread"]
-            res = (margin + line) if pick["side"] == h_abbr else (-margin - line)
+            line = float(pick.get("line", sim["market_spread"]))
+            res = (margin + line) if pick["side"] == h_abbr else (-margin + line)
             return "WIN" if res > 0 else ("PUSH" if res == 0 else "LOSS")
         elif pick["market"] == "TOTAL":
             tot = h_score + a_score
-            diff = (tot - sim["market_total"]) if pick["side"] == "OVER" else (sim["market_total"] - tot)
+            line = float(pick.get("line", sim["market_total"]))
+            diff = (tot - line) if pick["side"] == "OVER" else (line - tot)
             return "WIN" if diff > 0 else ("PUSH" if diff == 0 else "LOSS")
         else:
+            # Corregido: empate exacto en Moneyline (ej. 13-13 en NFL) es PUSH, nunca LOSS
+            if h_score == a_score:
+                return "PUSH"
             won = (h_score > a_score) if pick["side"] == h_abbr else (a_score > h_score)
             return "WIN" if won else "LOSS"
 
@@ -770,15 +853,13 @@ class BlitzEngine:
             return True
 
     def _score_parlay_leg(self, game: dict) -> float:
+        """Sin sesgo artificial hacia underdogs (+Spread)."""
         bp = game["best_pick"]
         sim = game.get("simulation", {})
         prob = float(bp.get("prob", 50.0))
         edge = float(bp.get("edge", 0.0))
-        mkt = bp.get("market", "")
 
-        score = (prob * 0.65) + (max(edge, 0.0) * 2.2)
-        if mkt in ("SPREAD", "PL") and "+" in bp.get("label", ""):
-            score += 2.2
+        score = (prob * 0.75) + (max(edge, 0.0) * 1.5)
 
         h_inj = float(sim.get("home_injury_pts", 0.0))
         a_inj = float(sim.get("away_injury_pts", 0.0))
@@ -796,47 +877,19 @@ class BlitzEngine:
 
         weekend_games = [g for g in games_list if self._is_weekend_game(g.get("kickoff", ""))]
         pool_games = weekend_games if weekend_games else games_list
-        n_games = len(pool_games)
-        if n_games < 2:
+        # Bloquear estrictamente cualquier pick con probabilidad < 58%
+        eligible = [g for g in pool_games if float(g["best_pick"].get("prob", 0.0)) >= 58.0]
+        if len(eligible) < 2:
             return {"confiable": None, "arriesgado": None}
 
-        scored = sorted(pool_games, key=self._score_parlay_leg, reverse=True)
-        target_safe = 3 if n_games >= 3 else 2
-
-        safe_games = [
-            g for g in scored
-            if g["best_pick"]["prob"] >= 62.0 and g["best_pick"].get("edge", 0.0) >= 3.0
-        ][:target_safe]
-
-        if len(safe_games) < target_safe:
-            chosen_ids = {g["game_id"] for g in safe_games}
-            backup_pool = [
-                g for g in scored
-                if g["game_id"] not in chosen_ids
-                and g["best_pick"]["prob"] >= 58.5
-                and g["best_pick"].get("edge", 0.0) >= 2.5
-            ]
-            safe_games.extend(backup_pool[: target_safe - len(safe_games)])
-
-        if len(safe_games) < 2:
-            chosen_ids = {g["game_id"] for g in safe_games}
-            extra = [g for g in scored if g["game_id"] not in chosen_ids]
-            safe_games.extend(extra[: 2 - len(safe_games)])
+        scored = sorted(eligible, key=self._score_parlay_leg, reverse=True)
+        target_safe = 3 if len(scored) >= 3 else 2
+        safe_games = scored[:target_safe]
 
         risky_games = []
-        if n_games >= 5 and len(safe_games) >= 2:
-            max_risky = 5 if n_games == 5 else 7
-            min_risky = 4 if n_games == 5 else 5
-            safe_ids = {g["game_id"] for g in safe_games}
-            complements = [
-                g for g in scored
-                if g["game_id"] not in safe_ids
-                and g["best_pick"]["prob"] >= 57.0
-                and g["best_pick"].get("edge", 0.0) >= 2.2
-            ]
-            combined = list(safe_games) + complements[: max_risky - len(safe_games)]
-            if len(combined) >= min_risky:
-                risky_games = combined
+        if len(scored) >= 4:
+            max_risky = 5 if len(scored) == 5 else 7
+            risky_games = scored[: min(max_risky, len(scored))]
 
         def to_legs(g_list):
             return [
@@ -1010,6 +1063,7 @@ class BlitzEngine:
             sim["home_last5"] = self.team_stats.get(h_abbr, {}).get("last5", sim.get("home_last5", []))
             sim["away_last5"] = self.team_stats.get(a_abbr, {}).get("last5", sim.get("away_last5", []))
 
+            sim_clean = {k: v for k, v in sim.items() if not k.startswith("_")}
             audit_status = self._eval_pick_outcome(best_pick, status_type, h_score, a_score, sim, h_abbr)
             out.append({
                 "game_id": gid,
@@ -1023,7 +1077,7 @@ class BlitzEngine:
                 "home_logo": home_c["team"].get("logo", ""),
                 "away_score": a_score,
                 "home_score": h_score,
-                "simulation": sim,
+                "simulation": sim_clean,
                 "best_pick": best_pick,
                 "audit_status": audit_status,
             })
