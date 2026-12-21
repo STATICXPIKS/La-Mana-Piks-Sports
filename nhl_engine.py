@@ -81,7 +81,7 @@ def build_lock_seal(game_id: str, pick_label: str, prob: float) -> dict:
 class FrostEngine:
     def __init__(self):
         self.state = self._load_json(NHL_STATE_FILE, {
-            "version": "FROST-IA v2.4",
+            "version": "FROST-IA v2.5",
             "weight_poisson": 0.72,
             "weight_ml": 0.28,
             "goals_mae": 1.65,
@@ -104,6 +104,7 @@ class FrostEngine:
         self.odds_provider = OddsProvider()
         self.team_stats = {}
         self.goalie_depth = {}
+        self.player_impact_map = {t: {} for t in NHL_TEAMS}
         self.elo_ratings = {t: 1500.0 for t in NHL_TEAMS}
         self.model_margin = None
         self.model_total = None
@@ -132,8 +133,9 @@ class FrostEngine:
             json.dump(self.state, f, indent=2)
 
     def fetch_goalie_depth(self):
-        print("[FROST-IA] Analizando porteros titulares vs. suplentes NHL (SV% y GS)...")
+        print("[FROST-IA] Analizando porteros (SV%, GS) y producción real de skaters (P/GP)...")
         depth = {}
+        skater_impacts = {t: {} for t in NHL_TEAMS}
         for abbr in NHL_TEAMS:
             try:
                 url = f"https://api-web.nhle.com/v1/club-stats/{abbr}/now"
@@ -158,9 +160,22 @@ class FrostEngine:
                         "starter": s,
                         "backup": {"name": "Suplente NHL", "gs": 1, "sv_pct": round(max(0.875, s["sv_pct"] - 0.015), 3), "gaa": round(s["gaa"] + 0.42, 2)},
                     }
+
+                # Impacto real de skaters por puntos por partido (P/GP)
+                for sk in res.get("skaters", []):
+                    gp = max(int(sk.get("gamesPlayed", 0) or 0), 1)
+                    pts = int(sk.get("points", 0) or 0)
+                    fn = sk.get("firstName", {}).get("default", "")
+                    ln = sk.get("lastName", {}).get("default", "")
+                    full_name = f"{fn} {ln}".strip().lower()
+                    if full_name:
+                        p_gp = pts / gp
+                        # Conversión realista: 1.2 P/GP ≈ 0.28 goles de impacto; 0.15 P/GP ≈ 0.03 goles
+                        skater_impacts[abbr][full_name] = round(float(np.clip(p_gp * 0.23, 0.02, 0.30)), 3)
             except Exception:
                 continue
         self.goalie_depth = depth
+        self.player_impact_map = skater_impacts
 
     def fetch_nhl_standings_and_history(self):
         print("[FROST-IA] Sincronizando estadísticas reales NHL 2025-26 y 2026-27...")
@@ -341,7 +356,7 @@ class FrostEngine:
                     best_mae = mae
                     best_w = round(float(w), 2)
 
-            v_num = float(self.state.get("version", "FROST-IA v2.4").split("v")[-1]) + 0.1
+            v_num = float(self.state.get("version", "FROST-IA v2.5").split("v")[-1]) + 0.1
             self.state["version"] = f"FROST-IA v{v_num:.1f}"
             self.state["weight_poisson"] = best_w
             self.state["weight_ml"] = round(1.0 - best_w, 2)
@@ -369,7 +384,7 @@ class FrostEngine:
         except Exception:
             return False
 
-    def _parse_nhl_injury(self, item: dict) -> dict | None:
+    def _parse_nhl_injury(self, item: dict, team_abbr: str = "") -> dict | None:
         status = str(item.get("status", "Day-To-Day"))
         status_low = status.lower()
         if any(k in status_low for k in ["injured reserve", "ir", "ltir"]):
@@ -393,7 +408,18 @@ class FrostEngine:
             f"https://a.espncdn.com/i/headshots/nhl/players/full/{ath_id}.png" if ath_id else ""
         )
 
-        base = 0.25 if pos == "G" else (0.14 if pos in ["C", "LW", "RW"] else 0.08)
+        # Impacto real desde NHL API (P/GP para skaters; porteros se resuelven por SV% real en _resolve_projected_goalie)
+        if pos == "G":
+            base = 0.0
+        else:
+            team_map = self.player_impact_map.get(team_abbr, {})
+            name_low = name.strip().lower()
+            base = team_map.get(name_low)
+            if base is None:
+                last_name = name_low.split()[-1] if name_low else ""
+                match_vals = [v for k, v in team_map.items() if last_name and k.endswith(last_name)]
+                base = match_vals[0] if match_vals else 0.04
+
         if any(k in status_low for k in ["out", "suspension"]):
             mult = 1.0
         elif "doubtful" in status_low:
@@ -434,7 +460,7 @@ class FrostEngine:
                     item_abbr = abbr or norm_nhl(item.get("athlete", {}).get("team", {}).get("abbreviation", ""))
                     if item_abbr not in inj_map:
                         continue
-                    parsed = self._parse_nhl_injury(item)
+                    parsed = self._parse_nhl_injury(item, team_abbr=item_abbr)
                     if parsed:
                         inj_map[item_abbr].append(parsed)
         except Exception as e:
@@ -453,7 +479,7 @@ class FrostEngine:
                         for inj in ath.get("injuries", []):
                             inj_copy = dict(inj)
                             inj_copy["athlete"] = ath
-                            parsed = self._parse_nhl_injury(inj_copy)
+                            parsed = self._parse_nhl_injury(inj_copy, team_abbr=abbr)
                             if parsed:
                                 inj_map[abbr].append(parsed)
                 inj_map[abbr].sort(key=lambda x: x["impact_pts"], reverse=True)
@@ -510,8 +536,8 @@ class FrostEngine:
         league_avg_g = self.league_avg_goals
         h_inj_list = self.injuries.get(home_team, [])
         a_inj_list = self.injuries.get(away_team, [])
-        h_inj_g = min(0.28, sum(x["impact_pts"] for x in h_inj_list if x["pos"] != "G") * 0.75)
-        a_inj_g = min(0.28, sum(x["impact_pts"] for x in a_inj_list if x["pos"] != "G") * 0.75)
+        h_inj_g = min(0.35, sum(x["impact_pts"] for x in h_inj_list if x["pos"] != "G"))
+        a_inj_g = min(0.35, sum(x["impact_pts"] for x in a_inj_list if x["pos"] != "G"))
 
         h_is_b2b = home_team in self.yesterday_teams
         a_is_b2b = away_team in self.yesterday_teams
@@ -691,10 +717,10 @@ class FrostEngine:
              "odds": sim.get("under_odds"), "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38)},
         ])
 
-        # Líneas alternativas con colchón (Over 5.5 / Under 6.5) y tope de cuota >= 1.50
+        # Líneas alternativas con colchón (Over 5.5 / Under 6.5) y tope de cuota >= 1.47
         if mkt_tot >= 6.0 and sim.get("prob_over_55", 0) >= 58.0:
             base_ov = sim.get("over_odds") or 1.91
-            alt_ov_odds = round(max(1.50, min(1.75, base_ov - 0.25)), 2)
+            alt_ov_odds = round(max(1.47, min(1.75, base_ov - 0.25)), 2)
             cands.append({
                 "market": "TOTAL",
                 "side": "OVER",
@@ -706,7 +732,7 @@ class FrostEngine:
             })
         if mkt_tot <= 6.0 and sim.get("prob_under_65", 0) >= 58.0:
             base_un = sim.get("under_odds") or 1.91
-            alt_un_odds = round(max(1.50, min(1.75, base_un - 0.25)), 2)
+            alt_un_odds = round(max(1.47, min(1.75, base_un - 0.25)), 2)
             cands.append({
                 "market": "TOTAL",
                 "side": "UNDER",
@@ -717,12 +743,12 @@ class FrostEngine:
                 "edge": calc_ev(sim["prob_under_65"], alt_un_odds, 59.5),
             })
 
-        # Regla estricta: priorizar mercados >= 58% y cuota >= 1.50
-        viable = [c for c in cands if c["prob"] >= 58.0 and (not c["odds"] or c["odds"] >= 1.50)]
+        # Regla estricta: priorizar mercados >= 58% y cuota >= 1.47
+        viable = [c for c in cands if c["prob"] >= 58.0 and (not c["odds"] or c["odds"] >= 1.47)]
         if viable:
             return max(viable, key=lambda x: x["prob"] * 0.72 + max(x["edge"], 0.0) * 1.1)
 
-        fallback_pool = [c for c in cands if not c["odds"] or c["odds"] >= 1.50] or cands
+        fallback_pool = [c for c in cands if not c["odds"] or c["odds"] >= 1.47] or cands
         return max(fallback_pool, key=lambda x: x["prob"])
 
     def _eval_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
