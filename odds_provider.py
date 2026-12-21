@@ -112,17 +112,47 @@ def estimate_ml_from_spread(spread_home: float | None, sport: str) -> tuple[floa
 
 class OddsProvider:
     def __init__(self):
+        self.sb_url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+        self.sb_key = os.environ.get("SUPABASE_KEY", "").strip()
+        self.use_supabase = bool(self.sb_url and self.sb_key)
         self.cache = self._load_cache()
         self.cache.setdefault("key_credits", {})
         self.cache.setdefault("active_key_idx", 0)
 
+    def _sb_headers(self, prefer: str = None) -> dict:
+        h = {
+            "apikey": self.sb_key,
+            "Authorization": f"Bearer {self.sb_key}",
+            "Content-Type": "application/json",
+        }
+        if prefer:
+            h["Prefer"] = prefer
+        return h
+
     def _load_cache(self) -> dict:
+        # 1) Prioridad: Supabase (sobrevive reinicios de Render)
+        if self.use_supabase:
+            try:
+                r = requests.get(
+                    f"{self.sb_url}/rest/v1/vault_periods?sport=eq.system&period_key=eq.odds_cache&select=data",
+                    headers=self._sb_headers(),
+                    timeout=8,
+                )
+                if r.status_code == 200:
+                    rows = r.json()
+                    if rows and isinstance(rows[0].get("data"), dict):
+                        return rows[0]["data"]
+            except Exception as e:
+                print(f"[WARN] OddsProvider no pudo leer caché de Supabase: {e}")
+
+        # 2) Respaldo: archivo local
         if os.path.exists(ODDS_CACHE_FILE):
             try:
                 with open(ODDS_CACHE_FILE, "r") as f:
                     return json.load(f)
             except Exception:
                 pass
+
         return {
             "sports": {},
             "credits_remaining": 1500,
@@ -137,6 +167,17 @@ class OddsProvider:
                 json.dump(self.cache, f, indent=2)
         except Exception as e:
             print(f"[WARN] No se pudo guardar odds_cache.json: {e}")
+
+        if self.use_supabase:
+            try:
+                requests.post(
+                    f"{self.sb_url}/rest/v1/vault_periods?on_conflict=sport,period_key",
+                    headers=self._sb_headers(prefer="resolution=merge-duplicates"),
+                    json=[{"sport": "system", "period_key": "odds_cache", "data": self.cache}],
+                    timeout=8,
+                )
+            except Exception as e:
+                print(f"[WARN] OddsProvider no pudo guardar caché en Supabase: {e}")
 
     def _get_api_keys(self) -> list[str]:
         keys = []
