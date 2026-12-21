@@ -81,7 +81,7 @@ def build_lock_seal(game_id: str, pick_label: str, prob: float) -> dict:
 class BlitzEngine:
     def __init__(self):
         self.state = self._load_json(NFL_STATE_FILE, {
-            "version": "BLITZ-IA v2.4",
+            "version": "BLITZ-IA v2.5",
             "weight_structural": 0.72,
             "weight_ml": 0.28,
             "hfa_points": 1.85,
@@ -105,6 +105,7 @@ class BlitzEngine:
         self.vault = SeasonVault()
         self.odds_provider = OddsProvider()
         self.team_stats = {}
+        self.player_impact_map = {t: {} for t in NFL_TEAMS}
         self.elo_ratings = {t: 1500.0 for t in NFL_TEAMS}
         self.model_spread = None
         self.model_total = None
@@ -181,6 +182,7 @@ class BlitzEngine:
 
         qb_map = {}
         splits_map = {}
+        impact_map = {t: {} for t in NFL_TEAMS}
         try:
             url_qbs = f"https://github.com/nflverse/nflverse-data/releases/download/player_stats/player_stats_{latest_season}.csv.gz"
             df_ps = pd.read_csv(url_qbs, compression="gzip", low_memory=False)
@@ -204,8 +206,30 @@ class BlitzEngine:
                     "rush_epa": round(float(np.clip(rush_epa, -0.35, 0.35)), 3),
                     "pass_rate": pass_rate,
                 }
+
+                # Impacto individual real por jugador ofensivo (QB, WR, RB, TE)
+                if team in impact_map:
+                    team_rec_yds = max(float(grp["receiving_yards"].sum()) if "receiving_yards" in grp.columns else 0.0, 1.0)
+                    team_rush_yds = max(float(grp["rushing_yards"].sum()) if "rushing_yards" in grp.columns else 0.0, 1.0)
+                    for pname, pgrp in grp.groupby("player_display_name"):
+                        pos = str(pgrp["position"].iloc[0]) if "position" in pgrp.columns else ""
+                        if pos == "QB":
+                            p_att = float(pgrp["attempts"].sum()) if "attempts" in pgrp.columns else 0.0
+                            if p_att >= 10:
+                                p_epa = float(pgrp["passing_epa"].sum()) / max(p_att, 1.0) if "passing_epa" in pgrp.columns else 0.0
+                                # Impacto real de QB titular basado en EPA/play sobre nivel suplente (-0.12)
+                                val = np.clip((p_epa + 0.12) * 14.0, 1.2, 4.2)
+                                impact_map[team][str(pname).strip().lower()] = round(float(val), 2)
+                        elif pos in ("WR", "TE", "RB"):
+                            rec_share = (float(pgrp["receiving_yards"].sum()) / team_rec_yds) if "receiving_yards" in pgrp.columns else 0.0
+                            rush_share = (float(pgrp["carries"].sum()) / max(rush_att, 1.0)) if "carries" in pgrp.columns else 0.0
+                            tot_share = (rec_share * 0.75) + (rush_share * 0.65)
+                            val = np.clip(tot_share * 4.5, 0.15, 1.85)
+                            impact_map[team][str(pname).strip().lower()] = round(float(val), 2)
         except Exception as e:
-            print(f"[WARN] QB/Splits stats fallback: {e}")
+            print(f"[WARN] QB/Splits/Player stats fallback: {e}")
+
+        self.player_impact_map = impact_map
 
         for team in NFL_TEAMS:
             tg = season_games[(season_games["home_team"] == team) | (season_games["away_team"] == team)].sort_values(["week", "gameday"])
@@ -332,7 +356,7 @@ class BlitzEngine:
             struct_pred_total = (val_df["combined_pf"] + val_df["combined_pa"]) / 2.0
             residuals_total = val_df["actual_total"] - (best_w * struct_pred_total + (1 - best_w) * ml_pred_total)
 
-            v_num = float(self.state.get("version", "BLITZ-IA v2.4").split("v")[-1]) + 0.1
+            v_num = float(self.state.get("version", "BLITZ-IA v2.5").split("v")[-1]) + 0.1
             self.state["version"] = f"BLITZ-IA v{v_num:.1f}"
             self.state["weight_structural"] = best_w
             self.state["weight_ml"] = round(1.0 - best_w, 2)
@@ -362,7 +386,7 @@ class BlitzEngine:
         except Exception:
             return False
 
-    def _parse_injury_item(self, item: dict, pos_war: dict, starter_qb: str = "") -> dict | None:
+    def _parse_injury_item(self, item: dict, pos_war: dict, starter_qb: str = "", team_abbr: str = "") -> dict | None:
         status = str(item.get("status", "Questionable"))
         status_low = status.lower()
         if any(k in status_low for k in ["injured reserve", "ir", "pup"]):
@@ -386,12 +410,24 @@ class BlitzEngine:
             f"https://a.espncdn.com/i/headshots/nfl/players/full/{ath_id}.png" if ath_id else ""
         )
 
-        if pos == "QB":
+        # Priorizar impacto real de nflverse (EPA / share de yardas y acarreos)
+        team_imp = self.player_impact_map.get(team_abbr, {})
+        name_low = name.strip().lower()
+        real_base = team_imp.get(name_low)
+        if real_base is None and name_low:
+            last_name = name_low.split()[-1]
+            matches = [v for k, v in team_imp.items() if last_name and k.endswith(last_name)]
+            if matches:
+                real_base = matches[0]
+
+        if real_base is not None:
+            base = real_base
+        elif pos == "QB":
             last_name = name.split()[-1].lower() if name else ""
             is_starter = bool(starter_qb and last_name and last_name in starter_qb.lower())
-            base = 3.2 if is_starter else 0.25
+            base = 3.2 if is_starter else 0.20
         else:
-            base = pos_war.get(pos, 0.30)
+            base = pos_war.get(pos, 0.25)
 
         if any(k in status_low for k in ["out", "suspension"]):
             mult = 1.0
@@ -417,8 +453,8 @@ class BlitzEngine:
 
     def fetch_injuries_and_news(self):
         pos_war = {
-            "QB": 3.2, "WR": 1.1, "LT": 0.9, "OT": 0.85, "RT": 0.8, "G": 0.55, "C": 0.6,
-            "EDGE": 1.0, "DE": 0.9, "DT": 0.7, "CB": 0.9, "S": 0.7, "LB": 0.7, "RB": 0.6, "TE": 0.6
+            "QB": 3.2, "WR": 0.75, "LT": 0.9, "OT": 0.85, "RT": 0.8, "G": 0.55, "C": 0.6,
+            "EDGE": 1.0, "DE": 0.9, "DT": 0.7, "CB": 0.9, "S": 0.7, "LB": 0.7, "RB": 0.5, "TE": 0.5
         }
         inj_map = {t: [] for t in NFL_TEAMS}
         name_to_abbr = {v[0].lower(): k for k, v in NFL_TEAMS.items()}
@@ -442,7 +478,7 @@ class BlitzEngine:
                     if item_abbr not in inj_map:
                         continue
                     s_qb = self.team_stats.get(item_abbr, {}).get("qb_name", starter_qb)
-                    parsed = self._parse_injury_item(item, pos_war, s_qb)
+                    parsed = self._parse_injury_item(item, pos_war, s_qb, team_abbr=item_abbr)
                     if parsed:
                         inj_map[item_abbr].append(parsed)
         except Exception as e:
@@ -463,7 +499,7 @@ class BlitzEngine:
                         for inj in ath.get("injuries", []):
                             inj_copy = dict(inj)
                             inj_copy["athlete"] = ath
-                            parsed = self._parse_injury_item(inj_copy, pos_war, s_qb)
+                            parsed = self._parse_injury_item(inj_copy, pos_war, s_qb, team_abbr=abbr)
                             if parsed:
                                 inj_map[abbr].append(parsed)
                 inj_map[abbr].sort(key=lambda x: x["impact_pts"], reverse=True)
@@ -561,8 +597,8 @@ class BlitzEngine:
 
         h_inj_list = self.injuries.get(home_team, [])
         a_inj_list = self.injuries.get(away_team, [])
-        h_inj_pts = min(4.0, sum(x["impact_pts"] for x in h_inj_list[:5]) * 0.50)
-        a_inj_pts = min(4.0, sum(x["impact_pts"] for x in a_inj_list[:5]) * 0.50)
+        h_inj_pts = min(4.2, sum(x["impact_pts"] for x in h_inj_list[:5]) * 0.55)
+        a_inj_pts = min(4.2, sum(x["impact_pts"] for x in a_inj_list[:5]) * 0.55)
 
         h_rest = self._compute_rest_profile(home_team, kickoff_iso)
         a_rest = self._compute_rest_profile(away_team, kickoff_iso)
@@ -763,7 +799,7 @@ class BlitzEngine:
 
         def alt_odds(base_odds: float, cushion_pts: float) -> float:
             base = base_odds or 1.91
-            return round(max(1.50, base - (cushion_pts * 0.11)), 2)
+            return round(max(1.47, base - (cushion_pts * 0.11)), 2)
 
         sp_h_odds = sim.get("spread_home_odds") or 1.91
         sp_a_odds = sim.get("spread_away_odds") or 1.91
@@ -779,15 +815,15 @@ class BlitzEngine:
             alt_pen = 3.2 if "Alt" in c.get("label", "") else 0.0
             return (c["prob"] * 0.55) + (max(c["edge"], 0.0) * 2.1) - alt_pen
 
-        # ---- 1) MEJOR MONEYLINE (solo si paga >= 1.50) ----
+        # ---- 1) MEJOR MONEYLINE (solo si paga >= 1.47) ----
         ml_cands = []
-        if ml_h_odds and float(ml_h_odds) >= 1.50:
+        if ml_h_odds and float(ml_h_odds) >= 1.47:
             ml_cands.append({
                 "market": "ML", "side": home, "label": f"{home} gana (ML)",
                 "prob": sim["prob_home_win"], "odds": float(ml_h_odds),
                 "edge": calc_ev(sim["prob_home_win"], float(ml_h_odds), ml_imp_h),
             })
-        if ml_a_odds and float(ml_a_odds) >= 1.50:
+        if ml_a_odds and float(ml_a_odds) >= 1.47:
             ml_cands.append({
                 "market": "ML", "side": away, "label": f"{away} gana (ML)",
                 "prob": sim["prob_away_win"], "odds": float(ml_a_odds),
@@ -808,7 +844,7 @@ class BlitzEngine:
                 oh = sp_h_odds if is_base else alt_odds(sp_h_odds, abs(lh - sp_h))
                 tag = "" if is_base else " Alt"
                 ph = p_home_sp(lh)
-                if oh >= 1.50:
+                if oh >= 1.47:
                     sp_cands.append({
                         "market": "SPREAD", "side": home, "line": lh,
                         "label": f"{home} {lh:+g} (Spread{tag})",
@@ -821,7 +857,7 @@ class BlitzEngine:
                 oa = sp_a_odds if is_base else alt_odds(sp_a_odds, abs(la - sp_a))
                 tag = "" if is_base else " Alt"
                 pa = p_away_sp(la)
-                if oa >= 1.50:
+                if oa >= 1.47:
                     sp_cands.append({
                         "market": "SPREAD", "side": away, "line": la,
                         "label": f"{away} {la:+g} (Spread{tag})",
@@ -842,7 +878,7 @@ class BlitzEngine:
                 o_ov = ov_odds if is_base else alt_odds(ov_odds, abs(tot_line - l_ov))
                 tag = "" if is_base else " Alt"
                 pov = p_over_tot(l_ov)
-                if o_ov >= 1.50:
+                if o_ov >= 1.47:
                     tot_cands.append({
                         "market": "TOTAL", "side": "OVER", "line": l_ov,
                         "label": f"Over {l_ov} Pts{tag}",
@@ -855,7 +891,7 @@ class BlitzEngine:
                 o_un = un_odds if is_base else alt_odds(un_odds, abs(l_un - tot_line))
                 tag = "" if is_base else " Alt"
                 pun = p_under_tot(l_un)
-                if o_un >= 1.50:
+                if o_un >= 1.47:
                     tot_cands.append({
                         "market": "TOTAL", "side": "UNDER", "line": l_un,
                         "label": f"Under {l_un} Pts{tag}",
@@ -864,11 +900,11 @@ class BlitzEngine:
 
         # Unir los 3 mercados y elegir el mejor por puntaje justo
         all_cands = ml_cands + sp_cands + tot_cands
-        viable = [c for c in all_cands if c["prob"] >= 58.0 and (not c["odds"] or float(c["odds"]) >= 1.50)]
+        viable = [c for c in all_cands if c["prob"] >= 58.0 and (not c["odds"] or float(c["odds"]) >= 1.47)]
         if viable:
             return max(viable, key=rank_score)
 
-        fallback_pool = [c for c in all_cands if not c["odds"] or float(c["odds"]) >= 1.50] or all_cands
+        fallback_pool = [c for c in all_cands if not c["odds"] or float(c["odds"]) >= 1.47] or all_cands
         return max(fallback_pool, key=lambda x: x["prob"])
 
     def _eval_pick_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
