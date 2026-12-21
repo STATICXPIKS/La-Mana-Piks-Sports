@@ -71,7 +71,6 @@ class FrostPropsEngine:
         self.summary_record = {"wins": 0, "losses": 0, "pushes": 0, "total": 0, "win_rate": 0.0}
 
     def _fetch_skater_l10(self, player_id: int) -> dict | None:
-        """Obtiene últimos 10 juegos reales desde NHL API para SOG, PTS y G."""
         try:
             url = f"https://api-web.nhle.com/v1/player/{player_id}/game-log/now"
             r = self.http.get(url, timeout=6)
@@ -97,7 +96,6 @@ class FrostPropsEngine:
             return None
 
     def _fetch_team_top_skaters(self, abbr: str) -> list:
-        """Trae los 4 skaters con más puntos/tiros del equipo."""
         try:
             url = f"https://api-web.nhle.com/v1/club-stats/{abbr}/now"
             r = self.http.get(url, timeout=6)
@@ -134,10 +132,6 @@ class FrostPropsEngine:
             return []
 
     def _estimate_market_over_odds(self, base_lam: float, line: float) -> float:
-        """
-        Estima la cuota de apertura del casino basada en el promedio base del jugador
-        (antes de aplicar ventaja de rival, portero suplente y B2B).
-        """
         mkt_prob = _poisson_over_prob(max(0.05, base_lam), line)
         imp = min(0.90, max(0.20, mkt_prob))
         return round(max(1.20, (1.0 / imp) * 0.94), 2)
@@ -160,7 +154,6 @@ class FrostPropsEngine:
             opp_goalie = sim.get(opp_goalie_key, {})
             opp_sv = float(opp_goalie.get("sv_pct", 0.903))
 
-            # Factores de matchup (defensa rival, portero, B2B)
             f_def = float(np.clip(opp_xga / league_xga, 0.88, 1.15))
             f_sog_opp = float(np.clip(opp_sog_allowed / 29.0, 0.90, 1.14))
             f_goalie = float(np.clip(1.0 + ((0.905 - opp_sv) * 4.5), 0.90, 1.16))
@@ -183,7 +176,6 @@ class FrostPropsEngine:
                     ("G", sk["g_pg"], l10["g_l10"], l10["g_list"], 0.5, "Over {line} Goles (G)", True),
                 ]:
                     base_lam = (0.60 * season_avg) + (0.40 * l10_avg)
-                    # Regresión a la media: si L3 > 135% del promedio anual, penalizar exceso; si < 65%, leve rebote
                     l3_avg = float(np.mean(l10_vals[:3])) if len(l10_vals) >= 3 else l10_avg
                     f_reg = 0.92 if (season_avg > 0 and l3_avg > season_avg * 1.35) else (1.03 if (season_avg > 0 and l3_avg < season_avg * 0.65) else 1.0)
 
@@ -233,45 +225,36 @@ class FrostPropsEngine:
 
     def _pick_diversified_top3(self, cands: list) -> list:
         """
-        Elige Top 3 diversificado: MÁXIMO 1 prop por equipo.
-        Filtro élite: prob >= 61%, cuota >= 1.45 y EV >= +2.5%.
+        Elige Top 3 diversificado (MÁXIMO 1 prop por equipo):
+        1) Primero prioridad élite: prob >= 61%, cuota >= 1.45 y EV >= +2.5%.
+        2) Si no se completan 3 élite, rellena con los mejores disponibles (prob >= 55%, cuota >= 1.43)
+           respetando máximo 1 por equipo.
         """
-        eligible = [
-            p for p in cands
-            if p["prob"] >= 61.0 and p["odds"] >= 1.45 and p.get("ev_pct", -99.0) >= 2.5
-        ]
-        eligible.sort(
-            key=lambda x: (x["prob"] * 0.55 + x.get("ev_pct", 0) * 2.0 + x["l10_hit_rate"] * 0.15),
+        sort_key = lambda x: (x["prob"] * 0.55 + x.get("ev_pct", 0) * 2.0 + x["l10_hit_rate"] * 0.15)
+        elite = sorted(
+            [p for p in cands if p["prob"] >= 61.0 and p["odds"] >= 1.45 and p.get("ev_pct", -99.0) >= 2.5],
+            key=sort_key,
             reverse=True,
         )
+        fallback = sorted(
+            [p for p in cands if p["prob"] >= 55.0 and p["odds"] >= 1.43],
+            key=sort_key,
+            reverse=True,
+        )
+
         chosen = []
         used_teams = set()
-        for p in eligible:
-            if p["team"] in used_teams:
-                continue
-            chosen.append(p)
-            used_teams.add(p["team"])
-            if len(chosen) == 3:
-                break
+        for pool in (elite, fallback):
+            for p in pool:
+                if p["team"] in used_teams:
+                    continue
+                chosen.append(p)
+                used_teams.add(p["team"])
+                if len(chosen) == 3:
+                    return chosen
         return chosen
 
-    def _audit_player_boxscore(self, game_id: str, player_id: int, market: str, line: float) -> str:
-        try:
-            url = f"https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/summary?event={game_id}"
-            r = self.http.get(url, timeout=6)
-            if r.status_code != 200:
-                return "PENDING"
-            return "PENDING"
-        except Exception:
-            return "PENDING"
-
     def sync_daily_props(self):
-        """
-        - Calcula props para todos los juegos próximos (hoy y mañana).
-        - Por partido (self.by_game): 3 mejores props de cada equipo (>=55%, cuota >=1.43).
-        - Top 3 por fecha (self.top3_by_date): MÁX 1 prop por equipo, >=61%, cuota >=1.45 y EV >= +2.5%.
-        - Sellado inmutable en Supabase: respeta props ya sellados (is_locked=True).
-        """
         now_utc = datetime.now(timezone.utc)
         tz_mx = timezone(timedelta(hours=-6))
         now_mx = now_utc.astimezone(tz_mx)
@@ -326,7 +309,6 @@ class FrostPropsEngine:
             prev_top3 = prev_blk.get("top3", [])
             prev_locked = [p for p in prev_top3 if p.get("is_locked")]
 
-            # Si ya había props sellados para esta fecha, se respetan intactos
             fresh_top3 = self._pick_diversified_top3(d_cands)
             if prev_locked:
                 merged = list(prev_locked)
