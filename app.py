@@ -19,8 +19,11 @@ is_warming_up = False
 def sync_all_sports():
     nfl.sync_live_schedule_and_audit()
     nhl.sync_live_schedule_and_audit()
-    nhl_props.sync_daily_props()
     nba.sync_live_schedule_and_audit()
+    try:
+        nhl_props.sync_daily_props()
+    except Exception as e:
+        print(f"[PROPS SYNC ERROR] {e}")
 
 
 def retrain_all_sports():
@@ -31,8 +34,11 @@ def retrain_all_sports():
     try:
         nfl.run_full_pipeline()
         nhl.run_full_pipeline()
-        nhl_props.sync_daily_props()
         nba.run_full_pipeline()
+        try:
+            nhl_props.sync_daily_props()
+        except Exception as e:
+            print(f"[PROPS RETRAIN ERROR] {e}")
     finally:
         is_warming_up = False
 
@@ -162,7 +168,10 @@ def simulate_nhl(
 @app.post("/api/nhl/recalibrate")
 def recalibrate_nhl():
     nhl.run_full_pipeline()
-    nhl_props.sync_daily_props()
+    try:
+        nhl_props.sync_daily_props()
+    except Exception as e:
+        print(f"[PROPS RECALIBRATE ERROR] {e}")
     return {"status": "RECALIBRATED", "state": nhl.state}
 
 
