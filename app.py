@@ -126,6 +126,7 @@ def get_nhl_dashboard():
         "injuries": nhl.injuries,
         "news": nhl.news,
         "props_top3": nhl_props.daily_top3,
+        "props_top3_by_date": nhl_props.top3_by_date,
         "props_record": nhl_props.summary_record,
         "props_by_game": nhl_props.by_game,
     }
@@ -136,6 +137,7 @@ def get_nhl_props():
     return {
         "ready": len(nhl_props.daily_top3) > 0 or len(nhl_props.all_candidates) > 0,
         "top3": nhl_props.daily_top3,
+        "props_top3_by_date": nhl_props.top3_by_date,
         "by_game": nhl_props.by_game,
         "candidates": nhl_props.all_candidates[:20],
         "record": nhl_props.summary_record,
