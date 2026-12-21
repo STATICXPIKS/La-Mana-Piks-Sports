@@ -85,7 +85,7 @@ def build_lock_seal(game_id: str, pick_label: str, prob: float) -> dict:
 class DunkEngine:
     def __init__(self):
         self.state = self._load_json(NBA_STATE_FILE, {
-            "version": "DUNK-IA v2.5",
+            "version": "DUNK-IA v2.7",
             "weight_efficiency": 0.72,
             "weight_ml": 0.28,
             "hca_points": 2.4,
@@ -323,7 +323,7 @@ class DunkEngine:
             eff_tot = (val["combined_rtg"] / 100.0) * val["expected_pace"]
             res_tot = val["actual_total"] - (best_w * eff_tot + (1 - best_w) * ml_tot)
 
-            v_num = float(self.state.get("version", "DUNK-IA v2.5").split("v")[-1]) + 0.1
+            v_num = float(self.state.get("version", "DUNK-IA v2.7").split("v")[-1]) + 0.1
             self.state["version"] = f"DUNK-IA v{v_num:.1f}"
             self.state["weight_efficiency"] = best_w
             self.state["weight_ml"] = round(1.0 - best_w, 2)
@@ -453,19 +453,26 @@ class DunkEngine:
         except Exception as e:
             print(f"[WARN] NBA News: {e}")
 
-    def _compute_fatigue_profile(self, team_abbr: str, is_away_today: bool) -> dict:
+    def _compute_fatigue_profile(self, team_abbr: str, is_away_today: bool, game_date_iso: str = None) -> dict:
         tz_mx = timezone(timedelta(hours=-6))
-        today_date = datetime.now(tz_mx).date()
+        if game_date_iso:
+            try:
+                ref_date = datetime.fromisoformat(game_date_iso.replace("Z", "+00:00")).astimezone(tz_mx).date()
+            except Exception:
+                ref_date = datetime.now(tz_mx).date()
+        else:
+            ref_date = datetime.now(tz_mx).date()
+
         entries = self.recent_schedule_log.get(team_abbr, [])
 
-        is_b2b = team_abbr in self.yesterday_teams
+        is_b2b = team_abbr in self.yesterday_teams and not game_date_iso
         games_last_3_days = 0
         consecutive_away = 1 if is_away_today else 0
 
         for item in reversed(entries):
             try:
                 g_dt = datetime.strptime(item["date"][:10], "%Y-%m-%d").date()
-                diff = (today_date - g_dt).days
+                diff = (ref_date - g_dt).days
                 if diff == 1:
                     is_b2b = True
                 if 1 <= diff <= 3:
@@ -480,7 +487,8 @@ class DunkEngine:
                 else:
                     break
 
-        is_3in4 = games_last_3_days >= 2
+        # Solo es 3-in-4 real cuando SÍ jugó ayer (B2B) y además tuvo otro juego en los últimos 3 días
+        is_3in4 = is_b2b and games_last_3_days >= 2
         is_long_road = is_away_today and consecutive_away >= 3
 
         pts_penalty = 0.0
@@ -515,6 +523,7 @@ class DunkEngine:
         custom_adj_away: float = 0.0,
         neutral_site: bool = False,
         seed_id: str = None,
+        game_date_iso: str = None,
     ):
         hs = self.team_stats.get(home_team)
         as_ = self.team_stats.get(away_team)
@@ -526,8 +535,8 @@ class DunkEngine:
         h_inj_pts = min(5.0, sum(x["impact_pts"] for x in h_inj_list) * 0.50)
         a_inj_pts = min(5.0, sum(x["impact_pts"] for x in a_inj_list) * 0.50)
 
-        h_fat = self._compute_fatigue_profile(home_team, is_away_today=False)
-        a_fat = self._compute_fatigue_profile(away_team, is_away_today=True)
+        h_fat = self._compute_fatigue_profile(home_team, is_away_today=False, game_date_iso=game_date_iso)
+        a_fat = self._compute_fatigue_profile(away_team, is_away_today=True, game_date_iso=game_date_iso)
         h_fat_pts = h_fat["pts_adj"]
         a_fat_pts = a_fat["pts_adj"]
 
@@ -535,6 +544,7 @@ class DunkEngine:
         if h_fat["is_3in4"] and a_fat["is_3in4"]:
             exp_pace -= 0.6
 
+        # Matchup real Ataque vs. Defensa (ORtg del equipo vs. DRtg del rival)
         h_off_exp = (hs["ortg"] + as_["drtg"]) / 2.0
         a_off_exp = (as_["ortg"] + hs["drtg"]) / 2.0
 
@@ -548,7 +558,9 @@ class DunkEngine:
         eff_away_pts = (a_off_exp / 100.0) * exp_pace - (hca / 2.0) - (a_inj_pts * 0.6) + (a_fat_pts * 0.5) + custom_adj_away
 
         eff_margin = eff_home_pts - eff_away_pts
-        eff_total = eff_home_pts + eff_away_pts
+        # En el total, el suplente cubre parte del volumen pero con menor eficiencia (~30% de impacto real):
+        inj_total_drag = (h_inj_pts + a_inj_pts) * 0.30
+        eff_total = ((h_off_exp + a_off_exp) / 100.0) * exp_pace - inj_total_drag + custom_adj_home + custom_adj_away
 
         if self.model_spread is not None and self.model_total is not None:
             X_p = pd.DataFrame([{
@@ -560,7 +572,7 @@ class DunkEngine:
                 "combined_rtg": (hs["ortg"] + as_["drtg"] + as_["ortg"] + hs["drtg"]) / 2.0,
             }])
             ml_margin = float(self.model_spread.predict(X_p)[0]) + altitude_bonus - h_inj_pts + a_inj_pts + h_fat_pts - a_fat_pts + custom_adj_home - custom_adj_away
-            ml_total = float(self.model_total.predict(X_p)[0]) - (h_inj_pts + a_inj_pts) * 0.35 + (h_fat_pts + a_fat_pts) * 0.35 + custom_adj_home + custom_adj_away
+            ml_total = float(self.model_total.predict(X_p)[0]) - (inj_total_drag * 0.5) + custom_adj_home + custom_adj_away
         else:
             ml_margin = eff_margin
             ml_total = eff_total
@@ -935,7 +947,7 @@ class DunkEngine:
                         seal = build_lock_seal(gid, best_pick["label"], best_pick["prob"])
                         sim.update({"is_locked": True, **seal})
                 else:
-                    sim = self.simulate_matchup(a_abbr, h_abbr, neutral_site=neutral, seed_id=gid)
+                    sim = self.simulate_matchup(a_abbr, h_abbr, neutral_site=neutral, seed_id=gid, game_date_iso=ev["date"])
                     if not sim:
                         continue
                     best_pick = self._select_best_pick(sim, a_abbr, h_abbr)
@@ -955,7 +967,12 @@ class DunkEngine:
                     mkt_sp = api_q.get("spread_line") if api_q.get("spread_line") is not None else espn_fb["spread_line"]
                     mkt_tot = api_q.get("total_line") if api_q.get("total_line") is not None else espn_fb["total_line"]
 
-                    sim = self.simulate_matchup(a_abbr, h_abbr, market_spread=mkt_sp, market_total=mkt_tot, neutral_site=neutral, seed_id=gid)
+                    sim = self.simulate_matchup(
+                        a_abbr, h_abbr,
+                        market_spread=mkt_sp, market_total=mkt_tot,
+                        neutral_site=neutral, seed_id=gid,
+                        game_date_iso=ev["date"],
+                    )
                     if not sim:
                         continue
 
