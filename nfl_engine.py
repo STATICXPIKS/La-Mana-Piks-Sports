@@ -769,59 +769,106 @@ class BlitzEngine:
         sp_a_odds = sim.get("spread_away_odds") or 1.91
         ov_odds = sim.get("over_odds") or 1.91
         un_odds = sim.get("under_odds") or 1.91
+        ml_h_odds = sim.get("ml_home_odds")
+        ml_a_odds = sim.get("ml_away_odds")
         ml_imp_h = min(88.0, max(12.0, 50.0 - sp_h * 3.1))
 
-        cands = [
-            {"market": "ML", "side": home, "label": f"{home} gana (ML)", "prob": sim["prob_home_win"],
-             "odds": sim.get("ml_home_odds"), "edge": calc_ev(sim["prob_home_win"], sim.get("ml_home_odds"), ml_imp_h)},
-            {"market": "ML", "side": away, "label": f"{away} gana (ML)", "prob": sim["prob_away_win"],
-             "odds": sim.get("ml_away_odds"), "edge": calc_ev(sim["prob_away_win"], sim.get("ml_away_odds"), 100.0 - ml_imp_h)},
-        ]
+        # Puntuación justa entre ML, Spread y Total:
+        # penaliza ligeramente los Alt comprados para que NO aplasten a ML/Totales limpios.
+        def rank_score(c: dict) -> float:
+            alt_pen = 3.2 if "Alt" in c.get("label", "") else 0.0
+            return (c["prob"] * 0.55) + (max(c["edge"], 0.0) * 2.1) - alt_pen
 
-        # Spreads base convertidos a .5 (evita empates exactos como +3, +5, +7, +14) + colchón +1 y +2 pts
+        # ---- 1) MEJOR MONEYLINE (solo si paga >= 1.50) ----
+        ml_cands = []
+        if ml_h_odds and float(ml_h_odds) >= 1.50:
+            ml_cands.append({
+                "market": "ML", "side": home, "label": f"{home} gana (ML)",
+                "prob": sim["prob_home_win"], "odds": float(ml_h_odds),
+                "edge": calc_ev(sim["prob_home_win"], float(ml_h_odds), ml_imp_h),
+            })
+        if ml_a_odds and float(ml_a_odds) >= 1.50:
+            ml_cands.append({
+                "market": "ML", "side": away, "label": f"{away} gana (ML)",
+                "prob": sim["prob_away_win"], "odds": float(ml_a_odds),
+                "edge": calc_ev(sim["prob_away_win"], float(ml_a_odds), 100.0 - ml_imp_h),
+            })
+
+        # ---- 2) MEJOR SPREAD (primero ve quién cubre la línea base del casino) ----
+        sp_cands = []
         base_h_hook = _to_hook_half(sp_h, push_up=True)
         base_a_hook = _to_hook_half(sp_a, push_up=True)
-        for delta in [0.0, 1.0, 2.0]:
-            lh = round(base_h_hook + delta, 1)
-            la = round(base_a_hook + delta, 1)
-            is_base_h = delta == 0.0 and abs(lh - sp_h) < 1e-6
-            is_base_a = delta == 0.0 and abs(la - sp_a) < 1e-6
-            oh = sp_h_odds if is_base_h else alt_odds(sp_h_odds, abs(lh - sp_h))
-            oa = sp_a_odds if is_base_a else alt_odds(sp_a_odds, abs(la - sp_a))
-            tag_h = "" if is_base_h else " Alt"
-            tag_a = "" if is_base_a else " Alt"
-            ph = p_home_sp(lh)
-            pa = p_away_sp(la)
-            cands.append({"market": "SPREAD", "side": home, "line": lh, "label": f"{home} {lh:+g} (Spread{tag_h})",
-                          "prob": ph, "odds": oh, "edge": calc_ev(ph, oh)})
-            cands.append({"market": "SPREAD", "side": away, "line": la, "label": f"{away} {la:+g} (Spread{tag_a})",
-                          "prob": pa, "odds": oa, "edge": calc_ev(pa, oa)})
+        base_ph = p_home_sp(base_h_hook)
+        base_pa = p_away_sp(base_a_hook)
 
-        # Totales con .5 y colchón de 2 puntos (Over baja línea, Under sube línea)
+        if base_ph >= base_pa:
+            for delta in [0.0, 1.0, 2.0]:
+                lh = round(base_h_hook + delta, 1)
+                is_base = delta == 0.0 and abs(lh - sp_h) < 1e-6
+                oh = sp_h_odds if is_base else alt_odds(sp_h_odds, abs(lh - sp_h))
+                tag = "" if is_base else " Alt"
+                ph = p_home_sp(lh)
+                if oh >= 1.50:
+                    sp_cands.append({
+                        "market": "SPREAD", "side": home, "line": lh,
+                        "label": f"{home} {lh:+g} (Spread{tag})",
+                        "prob": ph, "odds": oh, "edge": calc_ev(ph, oh),
+                    })
+        else:
+            for delta in [0.0, 1.0, 2.0]:
+                la = round(base_a_hook + delta, 1)
+                is_base = delta == 0.0 and abs(la - sp_a) < 1e-6
+                oa = sp_a_odds if is_base else alt_odds(sp_a_odds, abs(la - sp_a))
+                tag = "" if is_base else " Alt"
+                pa = p_away_sp(la)
+                if oa >= 1.50:
+                    sp_cands.append({
+                        "market": "SPREAD", "side": away, "line": la,
+                        "label": f"{away} {la:+g} (Spread{tag})",
+                        "prob": pa, "odds": oa, "edge": calc_ev(pa, oa),
+                    })
+
+        # ---- 3) MEJOR TOTAL (primero ve si gana Over o Under en la línea base) ----
+        tot_cands = []
         base_ov = _to_hook_half(tot_line, push_up=False)
         base_un = _to_hook_half(tot_line, push_up=True)
-        for delta in [0.0, 2.0]:
-            l_ov = round(base_ov - delta, 1)
-            l_un = round(base_un + delta, 1)
-            is_base_ov = delta == 0.0 and abs(l_ov - tot_line) < 1e-6
-            is_base_un = delta == 0.0 and abs(l_un - tot_line) < 1e-6
-            o_ov = ov_odds if is_base_ov else alt_odds(ov_odds, abs(tot_line - l_ov))
-            o_un = un_odds if is_base_un else alt_odds(un_odds, abs(l_un - tot_line))
-            tag_ov = "" if is_base_ov else " Alt"
-            tag_un = "" if is_base_un else " Alt"
-            pov = p_over_tot(l_ov)
-            pun = p_under_tot(l_un)
-            cands.append({"market": "TOTAL", "side": "OVER", "line": l_ov, "label": f"Over {l_ov} Pts{tag_ov}",
-                          "prob": pov, "odds": o_ov, "edge": calc_ev(pov, o_ov)})
-            cands.append({"market": "TOTAL", "side": "UNDER", "line": l_un, "label": f"Under {l_un} Pts{tag_un}",
-                          "prob": pun, "odds": o_un, "edge": calc_ev(pun, o_un)})
+        base_pov = p_over_tot(base_ov)
+        base_pun = p_under_tot(base_un)
 
-        # Regla estricta: priorizar mercados >= 58% y cuota >= 1.50
-        viable = [c for c in cands if c["prob"] >= 58.0 and (not c["odds"] or c["odds"] >= 1.50)]
+        if base_pov >= base_pun:
+            for delta in [0.0, 2.0]:
+                l_ov = round(base_ov - delta, 1)
+                is_base = delta == 0.0 and abs(l_ov - tot_line) < 1e-6
+                o_ov = ov_odds if is_base else alt_odds(ov_odds, abs(tot_line - l_ov))
+                tag = "" if is_base else " Alt"
+                pov = p_over_tot(l_ov)
+                if o_ov >= 1.50:
+                    tot_cands.append({
+                        "market": "TOTAL", "side": "OVER", "line": l_ov,
+                        "label": f"Over {l_ov} Pts{tag}",
+                        "prob": pov, "odds": o_ov, "edge": calc_ev(pov, o_ov),
+                    })
+        else:
+            for delta in [0.0, 2.0]:
+                l_un = round(base_un + delta, 1)
+                is_base = delta == 0.0 and abs(l_un - tot_line) < 1e-6
+                o_un = un_odds if is_base else alt_odds(un_odds, abs(l_un - tot_line))
+                tag = "" if is_base else " Alt"
+                pun = p_under_tot(l_un)
+                if o_un >= 1.50:
+                    tot_cands.append({
+                        "market": "TOTAL", "side": "UNDER", "line": l_un,
+                        "label": f"Under {l_un} Pts{tag}",
+                        "prob": pun, "odds": o_un, "edge": calc_ev(pun, o_un),
+                    })
+
+        # Unir los 3 mercados y elegir el mejor por puntaje justo
+        all_cands = ml_cands + sp_cands + tot_cands
+        viable = [c for c in all_cands if c["prob"] >= 58.0 and (not c["odds"] or float(c["odds"]) >= 1.50)]
         if viable:
-            return max(viable, key=lambda x: x["prob"] * 0.72 + max(x["edge"], 0.0) * 1.1)
+            return max(viable, key=rank_score)
 
-        fallback_pool = [c for c in cands if not c["odds"] or c["odds"] >= 1.50] or cands
+        fallback_pool = [c for c in all_cands if not c["odds"] or float(c["odds"]) >= 1.50] or all_cands
         return max(fallback_pool, key=lambda x: x["prob"])
 
     def _eval_pick_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
