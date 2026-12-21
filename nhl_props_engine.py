@@ -1,4 +1,5 @@
 import math
+import hashlib
 import requests
 import numpy as np
 from datetime import datetime, timedelta, timezone
@@ -16,6 +17,43 @@ def _poisson_over_prob(lam: float, line: float) -> float:
     return float(np.clip(1.0 - cdf, 0.0, 1.0))
 
 
+def _parse_kickoff_utc(iso_str: str) -> datetime | None:
+    if not iso_str:
+        return None
+    try:
+        return datetime.fromisoformat(str(iso_str).replace("Z", "+00:00")).astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _build_lock_meta(prop: dict, now_utc: datetime, tz_mx: timezone) -> dict:
+    """
+    Mismo criterio de sellado que los juegos:
+    - <= 4 horas para iniciar o partido iniciado/finalizado -> SELLADO (is_locked=True).
+    - > 4 horas para iniciar -> LÍNEA ABIERTA (is_locked=False).
+    """
+    kickoff_dt = _parse_kickoff_utc(prop.get("kickoff", ""))
+    status = str(prop.get("status", "pre")).lower()
+    hours_to_start = ((kickoff_dt - now_utc).total_seconds() / 3600.0) if kickoff_dt else 99.0
+    should_lock = (status != "pre") or (hours_to_start <= 4.0)
+
+    if should_lock:
+        raw_sig = f"{prop['game_id']}|{prop['player_id']}|{prop['market']}|{prop['line']}|{prop['prob']}|{prop['odds']}"
+        lock_hash = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:6].upper()
+        locked_at = now_utc.astimezone(tz_mx).strftime("%d %b · %I:%M %p CDMX").upper()
+        return {
+            "is_locked": True,
+            "locked_at": locked_at,
+            "lock_hash": lock_hash,
+        }
+
+    return {
+        "is_locked": False,
+        "locked_at": "",
+        "lock_hash": "",
+    }
+
+
 class FrostPropsEngine:
     def __init__(self, nhl_engine):
         self.nhl = nhl_engine
@@ -26,6 +64,7 @@ class FrostPropsEngine:
             "Accept": "application/json",
         })
         self.daily_top3 = []
+        self.top3_by_date = {}
         self.all_candidates = []
         self.by_game = {}
         self.audit_days = []
@@ -103,11 +142,12 @@ class FrostPropsEngine:
         imp = min(0.90, max(0.20, mkt_prob))
         return round(max(1.20, (1.0 / imp) * 0.94), 2)
 
-    def _eval_game_props(self, game: dict) -> list:
+    def _eval_game_props(self, game: dict, now_utc: datetime, tz_mx: timezone) -> list:
         sim = game.get("simulation", {})
         h_abbr = game["home_team"]
         a_abbr = game["away_team"]
         league_xga = max(float(self.nhl.league_avg_goals), 2.5)
+        date_str = str(game.get("date_str", ""))
 
         out_props = []
         for side, team_abbr, opp_abbr, opp_is_b2b, own_is_b2b, opp_goalie_key in [
@@ -156,10 +196,12 @@ class FrostPropsEngine:
                     prob_pct = round(prob_val * 100.0, 2)
                     hit_rate_l10 = round((sum(1 for v in l10_vals if v > line) / max(len(l10_vals), 1)) * 100.0, 1)
                     est_odds = self._estimate_market_over_odds(base_lam, line)
+                    fair_odds = round(1.0 / max(prob_val, 0.01), 2)
                     ev_pct = round(((prob_val * est_odds) - 1.0) * 100.0, 2)
 
-                    out_props.append({
+                    prop_obj = {
                         "game_id": str(game["game_id"]),
+                        "date_str": date_str,
                         "matchup": f"{a_abbr} @ {h_abbr}",
                         "kickoff": game["kickoff"],
                         "player_id": sk["player_id"],
@@ -178,13 +220,40 @@ class FrostPropsEngine:
                         "l10_avg": round(l10_avg, 2),
                         "l10_hit_rate": hit_rate_l10,
                         "prob": prob_pct,
+                        "fair_odds": fair_odds,
                         "odds": est_odds,
                         "ev_pct": ev_pct,
                         "status": game["status"],
                         "audit_status": "PENDING",
-                    })
+                    }
+                    prop_obj.update(_build_lock_meta(prop_obj, now_utc, tz_mx))
+                    out_props.append(prop_obj)
 
         return out_props
+
+    def _pick_diversified_top3(self, cands: list) -> list:
+        """
+        Elige Top 3 diversificado: MÁXIMO 1 prop por equipo.
+        Filtro élite: prob >= 61%, cuota >= 1.45 y EV >= +2.5%.
+        """
+        eligible = [
+            p for p in cands
+            if p["prob"] >= 61.0 and p["odds"] >= 1.45 and p.get("ev_pct", -99.0) >= 2.5
+        ]
+        eligible.sort(
+            key=lambda x: (x["prob"] * 0.55 + x.get("ev_pct", 0) * 2.0 + x["l10_hit_rate"] * 0.15),
+            reverse=True,
+        )
+        chosen = []
+        used_teams = set()
+        for p in eligible:
+            if p["team"] in used_teams:
+                continue
+            chosen.append(p)
+            used_teams.add(p["team"])
+            if len(chosen) == 3:
+                break
+        return chosen
 
     def _audit_player_boxscore(self, game_id: str, player_id: int, market: str, line: float) -> str:
         try:
@@ -198,21 +267,34 @@ class FrostPropsEngine:
 
     def sync_daily_props(self):
         """
+        - Calcula props para todos los juegos próximos (hoy y mañana).
         - Por partido (self.by_game): 3 mejores props de cada equipo (>=55%, cuota >=1.43).
-        - Top 3 diario (self.daily_top3): >=61%, cuota >=1.45 y EV >= +2.5%.
+        - Top 3 por fecha (self.top3_by_date): MÁX 1 prop por equipo, >=61%, cuota >=1.45 y EV >= +2.5%.
+        - Sellado inmutable en Supabase: respeta props ya sellados (is_locked=True).
         """
-        now_mx = datetime.now(timezone(timedelta(hours=-6)))
+        now_utc = datetime.now(timezone.utc)
+        tz_mx = timezone(timedelta(hours=-6))
+        now_mx = now_utc.astimezone(tz_mx)
         today_str = now_mx.strftime("%Y%m%d")
-        today_label = now_mx.strftime("%d %b").upper()
 
-        today_games = [g for g in (self.nhl.upcoming_games or []) if g.get("date_str") == today_str]
+        saved_periods = self.vault.get_all_periods("nhl_props") or {}
+
+        games_all = self.nhl.upcoming_games or []
         all_cands = []
         by_game = {}
+        cands_by_date = {}
+        label_by_date = {}
 
-        for g in today_games:
+        for g in games_all:
             gid = str(g["game_id"])
-            g_props = self._eval_game_props(g)
+            d_str = str(g.get("date_str", today_str))
+            if d_str not in label_by_date:
+                k_dt = _parse_kickoff_utc(g.get("kickoff", ""))
+                label_by_date[d_str] = k_dt.astimezone(tz_mx).strftime("%d %b").upper() if k_dt else d_str
+
+            g_props = self._eval_game_props(g, now_utc, tz_mx)
             all_cands.extend(g_props)
+            cands_by_date.setdefault(d_str, []).extend(g_props)
 
             h_abbr = g["home_team"]
             a_abbr = g["away_team"]
@@ -230,6 +312,7 @@ class FrostPropsEngine:
             by_game[gid] = {
                 "home_team": h_abbr,
                 "away_team": a_abbr,
+                "date_str": d_str,
                 "home_props": pick_team_top3(h_abbr),
                 "away_props": pick_team_top3(a_abbr),
             }
@@ -237,24 +320,39 @@ class FrostPropsEngine:
         self.by_game = by_game
         self.all_candidates = sorted(all_cands, key=lambda x: (x["prob"], x.get("ev_pct", 0)), reverse=True)
 
-        # Filtro estricto Top 3 diario: >= 61%, cuota >= 1.45 y EV >= +2.5%
-        eligible = [
-            p for p in self.all_candidates
-            if p["prob"] >= 61.0 and p["odds"] >= 1.45 and p.get("ev_pct", -99.0) >= 2.5
-        ]
-        eligible.sort(
-            key=lambda x: (x["prob"] * 0.55 + x.get("ev_pct", 0) * 2.0 + x["l10_hit_rate"] * 0.15),
-            reverse=True,
-        )
-        self.daily_top3 = eligible[:3]
+        top3_by_date = {}
+        for d_str, d_cands in cands_by_date.items():
+            prev_blk = saved_periods.get(d_str, {})
+            prev_top3 = prev_blk.get("top3", [])
+            prev_locked = [p for p in prev_top3 if p.get("is_locked")]
 
-        if self.daily_top3:
-            self.vault.save_period_snapshot("nhl_props", today_str, {
-                "date_key": today_str,
-                "label": today_label,
-                "top3": self.daily_top3,
-            })
+            # Si ya había props sellados para esta fecha, se respetan intactos
+            fresh_top3 = self._pick_diversified_top3(d_cands)
+            if prev_locked:
+                merged = list(prev_locked)
+                used_teams = {p["team"] for p in merged}
+                for cand in fresh_top3:
+                    if len(merged) >= 3:
+                        break
+                    if cand["team"] in used_teams:
+                        continue
+                    merged.append(cand)
+                    used_teams.add(cand["team"])
+                final_top3 = merged[:3]
+            else:
+                final_top3 = fresh_top3
 
+            top3_by_date[d_str] = final_top3
+
+            if final_top3:
+                self.vault.save_period_snapshot("nhl_props", d_str, {
+                    "date_key": d_str,
+                    "label": label_by_date.get(d_str, d_str),
+                    "top3": final_top3,
+                })
+
+        self.top3_by_date = top3_by_date
+        self.daily_top3 = top3_by_date.get(today_str, [])
         self._recompute_record()
 
     def _recompute_record(self):
