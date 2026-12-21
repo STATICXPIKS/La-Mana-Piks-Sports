@@ -129,6 +129,7 @@ def get_nhl_dashboard():
         "props_top3_by_date": nhl_props.top3_by_date,
         "props_record": nhl_props.summary_record,
         "props_by_game": nhl_props.by_game,
+        "props_audit_days": nhl_props.audit_days,
     }
 
 
