@@ -58,6 +58,13 @@ def norm_nhl(abbr: str) -> str:
     return mapping.get(str(abbr).upper(), str(abbr).upper())
 
 
+def _to_hook_half(val: float, push_up: bool = True) -> float:
+    """Convierte un número entero (ej. 6) en medio punto (.5) para evitar PUSH."""
+    if abs(val - round(val)) < 1e-6:
+        return round(val + (0.5 if push_up else -0.5), 1)
+    return round(val, 1)
+
+
 def build_lock_seal(game_id: str, pick_label: str, prob: float) -> dict:
     tz_mx = timezone(timedelta(hours=-6))
     now_mx = datetime.now(tz_mx)
@@ -74,15 +81,20 @@ def build_lock_seal(game_id: str, pick_label: str, prob: float) -> dict:
 class FrostEngine:
     def __init__(self):
         self.state = self._load_json(NHL_STATE_FILE, {
-            "version": "FROST-IA v2.2",
-            "weight_poisson": 0.62,
-            "weight_ml": 0.38,
+            "version": "FROST-IA v2.4",
+            "weight_poisson": 0.72,
+            "weight_ml": 0.28,
             "goals_mae": 1.65,
             "home_ice_adv": 0.18,
             "total_mae": 1.80,
             "last_calibrated": datetime.now(timezone.utc).isoformat(),
             "calibration_log": [],
         })
+        # Garantizar tope máximo de LightGBM al 30% (mínimo 70% estructural)
+        if float(self.state.get("weight_ml", 0.28)) > 0.30:
+            self.state["weight_ml"] = 0.30
+            self.state["weight_poisson"] = 0.70
+
         self.http = requests.Session()
         self.http.headers.update({
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -319,15 +331,17 @@ class FrostEngine:
             hia = float(self.state.get("home_ice_adv", 0.18))
             ml_margin = self.model_margin.predict(val[features])
             pois_margin = (val["elo_diff"] / 150.0) + hia + (val["xgf_diff"] + val["xga_diff"]) * 0.45
-            best_w = float(self.state.get("weight_poisson", 0.62))
+
+            # Límite estricto: LightGBM <= 30%, Estructural >= 70%
+            best_w = 0.72
             best_mae = 999.0
-            for w in np.linspace(0.40, 0.80, 9):
+            for w in np.linspace(0.70, 0.85, 7):
                 mae = mean_absolute_error(val["actual_margin"], w * pois_margin + (1 - w) * ml_margin)
                 if mae < best_mae:
                     best_mae = mae
                     best_w = round(float(w), 2)
 
-            v_num = float(self.state.get("version", "FROST-IA v2.2").split("v")[-1]) + 0.1
+            v_num = float(self.state.get("version", "FROST-IA v2.4").split("v")[-1]) + 0.1
             self.state["version"] = f"FROST-IA v{v_num:.1f}"
             self.state["weight_poisson"] = best_w
             self.state["weight_ml"] = round(1.0 - best_w, 2)
@@ -550,8 +564,9 @@ class FrostEngine:
             lambda_home_ml = lambda_home_pois
             lambda_away_ml = lambda_away_pois
 
-        w_p = float(self.state.get("weight_poisson", 0.62))
-        w_m = float(self.state.get("weight_ml", 0.38))
+        # Garantizar mínimo 70% estructural / máximo 30% LightGBM
+        w_p = max(0.70, float(self.state.get("weight_poisson", 0.72)))
+        w_m = round(1.0 - w_p, 2)
         raw_lam_h = (w_p * lambda_home_pois) + (w_m * lambda_home_ml)
         raw_lam_a = (w_p * lambda_away_pois) + (w_m * lambda_away_ml)
 
@@ -645,10 +660,9 @@ class FrostEngine:
     def _select_best_pick(self, sim: dict, away: str, home: str):
         pl_h = sim["market_puckline"]
         pl_a = -pl_h
-        mkt_tot = sim["market_total"]
-        edge_tot = abs(sim["proj_total"] - mkt_tot)
+        mkt_tot = float(sim["market_total"])
 
-        def calc_ev(prob_pct, dec_odds, fallback_imp):
+        def calc_ev(prob_pct, dec_odds, fallback_imp=52.38):
             if dec_odds and dec_odds > 1.01:
                 return round(((prob_pct / 100.0) * dec_odds - 1.0) * 100.0, 2)
             return round(prob_pct - fallback_imp, 2)
@@ -667,17 +681,20 @@ class FrostEngine:
              "odds": sim.get("spread_away_odds"), "edge": calc_ev(sim["prob_away_pl"], sim.get("spread_away_odds"), 100.0 - pl_imp_h)},
         ]
 
-        if edge_tot >= 0.45:
-            cands.extend([
-                {"market": "TOTAL", "side": "OVER", "line": mkt_tot, "label": f"Over {mkt_tot} Goles", "prob": sim["prob_over"],
-                 "odds": sim.get("over_odds"), "edge": calc_ev(sim["prob_over"], sim.get("over_odds"), 52.38)},
-                {"market": "TOTAL", "side": "UNDER", "line": mkt_tot, "label": f"Under {mkt_tot} Goles", "prob": sim["prob_under"],
-                 "odds": sim.get("under_odds"), "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38)},
-            ])
+        # Totales base convertidos a .5 para evitar PUSH en números enteros
+        ov_line = _to_hook_half(mkt_tot, push_up=False)
+        un_line = _to_hook_half(mkt_tot, push_up=True)
+        cands.extend([
+            {"market": "TOTAL", "side": "OVER", "line": ov_line, "label": f"Over {ov_line} Goles", "prob": sim["prob_over"],
+             "odds": sim.get("over_odds"), "edge": calc_ev(sim["prob_over"], sim.get("over_odds"), 52.38)},
+            {"market": "TOTAL", "side": "UNDER", "line": un_line, "label": f"Under {un_line} Goles", "prob": sim["prob_under"],
+             "odds": sim.get("under_odds"), "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38)},
+        ])
 
-        if mkt_tot >= 6.5 and sim.get("prob_over_55", 0) >= 59.0:
+        # Líneas alternativas con colchón (Over 5.5 / Under 6.5) y tope de cuota >= 1.50
+        if mkt_tot >= 6.0 and sim.get("prob_over_55", 0) >= 58.0:
             base_ov = sim.get("over_odds") or 1.91
-            alt_ov_odds = round(max(1.56, min(1.75, base_ov - 0.30)), 2)
+            alt_ov_odds = round(max(1.50, min(1.75, base_ov - 0.25)), 2)
             cands.append({
                 "market": "TOTAL",
                 "side": "OVER",
@@ -687,9 +704,9 @@ class FrostEngine:
                 "odds": alt_ov_odds,
                 "edge": calc_ev(sim["prob_over_55"], alt_ov_odds, 59.5),
             })
-        elif mkt_tot <= 5.5 and sim.get("prob_under_65", 0) >= 59.0:
+        if mkt_tot <= 6.0 and sim.get("prob_under_65", 0) >= 58.0:
             base_un = sim.get("under_odds") or 1.91
-            alt_un_odds = round(max(1.56, min(1.75, base_un - 0.30)), 2)
+            alt_un_odds = round(max(1.50, min(1.75, base_un - 0.25)), 2)
             cands.append({
                 "market": "TOTAL",
                 "side": "UNDER",
@@ -700,12 +717,13 @@ class FrostEngine:
                 "edge": calc_ev(sim["prob_under_65"], alt_un_odds, 59.5),
             })
 
-        viable = [c for c in cands if c["prob"] >= 55.0 and c["edge"] > 2.5 and (not c["odds"] or c["odds"] >= 1.56)]
+        # Regla estricta: priorizar mercados >= 58% y cuota >= 1.50
+        viable = [c for c in cands if c["prob"] >= 58.0 and (not c["odds"] or c["odds"] >= 1.50)]
         if viable:
-            return max(viable, key=lambda x: x["prob"] * 0.60 + x["edge"] * 1.4)
-        non_cheap = [c for c in cands if not c["odds"] or c["odds"] >= 1.52]
-        pool = non_cheap if non_cheap else cands
-        return max(pool, key=lambda x: x["prob"] * 0.75 + x["edge"])
+            return max(viable, key=lambda x: x["prob"] * 0.72 + max(x["edge"], 0.0) * 1.1)
+
+        fallback_pool = [c for c in cands if not c["odds"] or c["odds"] >= 1.50] or cands
+        return max(fallback_pool, key=lambda x: x["prob"])
 
     def _eval_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
         if status != "post":
@@ -721,19 +739,18 @@ class FrostEngine:
             diff = (tot - line_tot) if pick["side"] == "OVER" else (line_tot - tot)
             return "WIN" if diff > 0 else ("PUSH" if diff == 0 else "LOSS")
         else:
+            if h_score == a_score:
+                return "PUSH"
             won = (h_score > a_score) if pick["side"] == h_abbr else (a_score > h_score)
             return "WIN" if won else "LOSS"
 
     def _score_parlay_leg(self, game: dict) -> float:
+        """Sin sesgo artificial hacia underdogs (+1.5 PL)."""
         bp = game["best_pick"]
         sim = game.get("simulation", {})
         prob = float(bp.get("prob", 50.0))
         edge = float(bp.get("edge", 0.0))
-        mkt = bp.get("market", "")
-
-        score = (prob * 0.65) + (max(edge, 0.0) * 2.2)
-        if mkt in ("SPREAD", "PL") and "+" in bp.get("label", ""):
-            score += 2.2
+        score = (prob * 0.75) + (max(edge, 0.0) * 1.5)
 
         side = bp.get("side", "")
         if (side == game.get("home_team") and sim.get("home_b2b")) or (
@@ -744,47 +761,19 @@ class FrostEngine:
         return round(score, 2)
 
     def _build_daily_parlays(self, games_list: list, date_label: str):
-        n_games = len(games_list) if games_list else 0
-        if n_games < 2:
+        # Regla estricta: bloquear cualquier pick < 58% en parlays
+        eligible = [g for g in (games_list or []) if float(g["best_pick"].get("prob", 0.0)) >= 58.0]
+        if len(eligible) < 2:
             return {"confiable": None, "arriesgado": None}
 
-        scored = sorted(games_list, key=self._score_parlay_leg, reverse=True)
-        target_safe = 3 if n_games >= 3 else 2
-
-        safe_games = [
-            g for g in scored
-            if g["best_pick"]["prob"] >= 62.0 and g["best_pick"].get("edge", 0.0) >= 3.0
-        ][:target_safe]
-
-        if len(safe_games) < target_safe:
-            chosen_ids = {g["game_id"] for g in safe_games}
-            backup_pool = [
-                g for g in scored
-                if g["game_id"] not in chosen_ids
-                and g["best_pick"]["prob"] >= 58.5
-                and g["best_pick"].get("edge", 0.0) >= 2.5
-            ]
-            safe_games.extend(backup_pool[: target_safe - len(safe_games)])
-
-        if len(safe_games) < 2:
-            chosen_ids = {g["game_id"] for g in safe_games}
-            extra = [g for g in scored if g["game_id"] not in chosen_ids]
-            safe_games.extend(extra[: 2 - len(safe_games)])
+        scored = sorted(eligible, key=self._score_parlay_leg, reverse=True)
+        target_safe = 3 if len(scored) >= 3 else 2
+        safe_games = scored[:target_safe]
 
         risky_games = []
-        if n_games >= 5 and len(safe_games) >= 2:
-            max_risky = 5 if n_games == 5 else 7
-            min_risky = 4 if n_games == 5 else 5
-            safe_ids = {g["game_id"] for g in safe_games}
-            complements = [
-                g for g in scored
-                if g["game_id"] not in safe_ids
-                and g["best_pick"]["prob"] >= 57.0
-                and g["best_pick"].get("edge", 0.0) >= 2.2
-            ]
-            combined = list(safe_games) + complements[: max_risky - len(safe_games)]
-            if len(combined) >= min_risky:
-                risky_games = combined
+        if len(scored) >= 5:
+            max_risky = 5 if len(scored) == 5 else 7
+            risky_games = scored[:max_risky]
 
         def to_legs(g_list):
             return [
