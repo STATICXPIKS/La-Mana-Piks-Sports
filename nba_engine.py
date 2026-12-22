@@ -748,15 +748,7 @@ class DunkEngine:
         ml_a_odds = sim.get("ml_away_odds")
         ml_imp_h = min(88.0, max(12.0, 50.0 - sp_h * 3.1))
 
-        # Penalización fuerte a líneas Alt y a spreads grandes de underdog (riesgo de paliza)
-        def rank_score(c: dict) -> float:
-            alt_pen = 5.5 if "Alt" in c.get("label", "") else 0.0
-            blowout_pen = 0.0
-            if c["market"] == "SPREAD" and float(c.get("line", 0.0)) > 8.5:
-                blowout_pen = 4.5
-            return (c["prob"] * 0.55) + (max(c["edge"], 0.0) * 2.1) - alt_pen - blowout_pen
-
-        # ---- 1) MEJOR MONEYLINE (solo si paga >= 1.47) ----
+        # ---- 1) MONEYLINE (solo si paga >= 1.47) ----
         ml_cands = []
         if ml_h_odds and float(ml_h_odds) >= 1.47:
             ml_cands.append({
@@ -771,7 +763,7 @@ class DunkEngine:
                 "edge": calc_ev(sim["prob_away_win"], float(ml_a_odds), 100.0 - ml_imp_h),
             })
 
-        # ---- 2) MEJOR SPREAD (priorizando la línea principal del casino) ----
+        # ---- 2) SPREAD (priorizando la línea principal del casino) ----
         sp_cands = []
         base_h_hook = _to_hook_half(sp_h, push_up=True)
         base_a_hook = _to_hook_half(sp_a, push_up=True)
@@ -786,7 +778,7 @@ class DunkEngine:
                 tag = "" if is_base else " Alt"
                 ph = p_home_sp(lh)
                 if lh > 8.5:
-                    ph = min(ph, 61.9)  # Tope para que underdogs +9.5/+11.5 no salgan como ELITE
+                    ph = min(ph, 61.9)
                 if oh >= 1.47:
                     sp_cands.append({
                         "market": "SPREAD", "side": home, "line": lh,
@@ -809,7 +801,7 @@ class DunkEngine:
                         "prob": round(pa, 2), "odds": oa, "edge": calc_ev(pa, oa),
                     })
 
-        # ---- 3) MEJOR TOTAL (priorizando línea principal del casino) ----
+        # ---- 3) TOTAL (priorizando línea principal del casino) ----
         tot_cands = []
         base_ov = _to_hook_half(tot_line, push_up=False)
         base_un = _to_hook_half(tot_line, push_up=True)
@@ -843,13 +835,42 @@ class DunkEngine:
                         "prob": pun, "odds": o_un, "edge": calc_ev(pun, o_un),
                     })
 
-        all_cands = ml_cands + sp_cands + tot_cands
-        viable = [c for c in all_cands if c["prob"] >= 58.0 and (not c["odds"] or float(c["odds"]) >= 1.47)]
-        if viable:
-            return max(viable, key=rank_score)
+        # Regla cuantitativa de 2 pasos (sin alt_pen fijo):
+        def base_score(c: dict) -> float:
+            blowout_pen = 4.5 if (c["market"] == "SPREAD" and float(c.get("line", 0.0)) > 8.5) else 0.0
+            return (c["prob"] * 0.55) + (max(c["edge"], 0.0) * 2.1) - blowout_pen
 
-        fallback_pool = [c for c in all_cands if not c["odds"] or float(c["odds"]) >= 1.47] or all_cands
-        return max(fallback_pool, key=rank_score)
+        all_cands = ml_cands + sp_cands + tot_cands
+        main_cands = [c for c in all_cands if "Alt" not in c.get("label", "")]
+        alt_cands = [c for c in all_cands if "Alt" in c.get("label", "")]
+
+        main_viable = [c for c in main_cands if c["prob"] >= 58.0 and (not c["odds"] or float(c["odds"]) >= 1.47)]
+        best_main = max(main_viable, key=base_score) if main_viable else (
+            max([c for c in main_cands if not c["odds"] or float(c["odds"]) >= 1.47] or main_cands, key=base_score)
+            if main_cands else None
+        )
+
+        # Una línea Alt SOLO entra si mejora el EV o aporta +3.0% de probabilidad real con cuota >= 1.50
+        qualified_alts = [
+            c for c in alt_cands
+            if c["prob"] >= 58.0
+            and c.get("odds")
+            and float(c["odds"]) >= 1.50
+            and (
+                best_main is None
+                or c["edge"] > best_main["edge"]
+                or c["prob"] >= (best_main["prob"] + 3.0)
+            )
+        ]
+
+        if qualified_alts:
+            best_alt = max(qualified_alts, key=base_score)
+            if best_main is None or base_score(best_alt) >= base_score(best_main):
+                return best_alt
+
+        if best_main:
+            return best_main
+        return max(all_cands, key=base_score)
 
     def _eval_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
         if status != "post":
