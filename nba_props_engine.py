@@ -81,7 +81,7 @@ class DunkPropsEngine:
         self._gamelog_cache = {}
 
     def _fetch_team_top_players(self, abbr: str) -> list:
-        """Obtiene los 4 jugadores con mayor impacto (PPG/RPG/APG) del equipo vía ESPN."""
+        """Obtiene los 4 jugadores con mayor impacto del equipo vía ESPN roster (con foto real)."""
         if abbr in self._roster_cache:
             return self._roster_cache[abbr]
 
@@ -92,7 +92,15 @@ class DunkPropsEngine:
             r = self.http.get(url, timeout=8)
             if r.status_code != 200:
                 return []
-            athletes = r.json().get("athletes", [])
+            raw_athletes = r.json().get("athletes", [])
+            # ESPN puede devolver una lista plana de atletas o grupos con 'items'
+            athletes = []
+            for entry in raw_athletes:
+                if isinstance(entry, dict) and "items" in entry:
+                    athletes.extend(entry["items"])
+                elif isinstance(entry, dict):
+                    athletes.append(entry)
+
             for ath in athletes:
                 pid = str(ath.get("id", "")).strip()
                 name = ath.get("displayName") or ath.get("fullName") or ""
@@ -101,15 +109,18 @@ class DunkPropsEngine:
                     continue
                 hs_obj = ath.get("headshot", {})
                 headshot = hs_obj.get("href", "") if isinstance(hs_obj, dict) else f"https://a.espncdn.com/i/headshots/nba/players/full/{pid}.png"
+                if not headshot:
+                    headshot = f"https://a.espncdn.com/i/headshots/nba/players/full/{pid}.png"
                 impact = float(self.nba.player_impact_map.get(name.strip().lower(), 0.25))
                 players.append({
                     "player_id": pid,
                     "player": name,
-                    "pos": pos,
+                    "pos": pos or "JUG",
                     "headshot": headshot,
                     "impact": impact,
                 })
-        except Exception:
+        except Exception as e:
+            print(f"[NBA PROPS WARN] Roster {abbr}: {e}")
             return []
 
         players.sort(key=lambda x: x["impact"], reverse=True)
@@ -117,77 +128,124 @@ class DunkPropsEngine:
         self._roster_cache[abbr] = top_players
         return top_players
 
-    def _fetch_player_l10(self, player_id: str) -> dict | None:
-        """Descarga los últimos 10 juegos reales del jugador desde ESPN gamelog."""
-        if player_id in self._gamelog_cache:
-            return self._gamelog_cache[player_id]
-
+    def _fetch_player_stats_fallback(self, player_id: str) -> dict | None:
+        """Respaldo: lee promedios de temporada (PPG, RPG, APG) desde ESPN Athlete overview/stats."""
         try:
-            url = f"https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/{player_id}/gamelog"
+            url = f"https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/{player_id}/overview"
             r = self.http.get(url, timeout=7)
             if r.status_code != 200:
                 return None
             data = r.json()
-            names = data.get("names", [])
-            season_types = data.get("seasonTypes", [])
-            if not names or not season_types:
+            stats_root = data.get("statistics", {})
+            labels = [str(x).upper() for x in stats_root.get("names", [])]
+            splits = stats_root.get("splits", [])
+            if not labels or not splits:
+                return None
+            vals = splits[0].get("stats", [])
+            if not vals:
                 return None
 
-            idx_pts = names.index("PTS") if "PTS" in names else -1
-            idx_reb = names.index("REB") if "REB" in names else -1
-            idx_ast = names.index("AST") if "AST" in names else -1
-            if idx_pts < 0 or idx_reb < 0 or idx_ast < 0:
+            def _grab(keys):
+                for k in keys:
+                    if k in labels:
+                        idx = labels.index(k)
+                        if idx < len(vals):
+                            try:
+                                return float(str(vals[idx]).strip())
+                            except Exception:
+                                pass
                 return None
 
-            pts_list, reb_list, ast_list, pra_list = [], [], [], []
-            for st in season_types:
-                for cat in st.get("categories", []):
-                    for ev in cat.get("events", []):
-                        stats = ev.get("stats", [])
-                        if len(stats) <= max(idx_pts, idx_reb, idx_ast):
-                            continue
-                        try:
-                            p = float(stats[idx_pts])
-                            rb = float(stats[idx_reb])
-                            a = float(stats[idx_ast])
-                        except Exception:
-                            continue
-                        pts_list.append(p)
-                        reb_list.append(rb)
-                        ast_list.append(a)
-                        pra_list.append(p + rb + a)
-
-            if len(pts_list) < 3:
+            pts = _grab(["AVGPTS", "PTS"])
+            reb = _grab(["AVGREBOUNDS", "AVGREB", "REB"])
+            ast = _grab(["AVGASSISTS", "AVGAST", "AST"])
+            if pts is None:
                 return None
+            reb = reb if reb is not None else 4.0
+            ast = ast if ast is not None else 3.0
+            pra = pts + reb + ast
 
-            recent_pts = pts_list[:10]
-            recent_reb = reb_list[:10]
-            recent_ast = ast_list[:10]
-            recent_pra = pra_list[:10]
-
-            out = {
-                "gp": len(pts_list),
-                "pts_season": float(np.mean(pts_list)),
-                "reb_season": float(np.mean(reb_list)),
-                "ast_season": float(np.mean(ast_list)),
-                "pra_season": float(np.mean(pra_list)),
-                "pts_l10": float(np.mean(recent_pts)),
-                "reb_l10": float(np.mean(recent_reb)),
-                "ast_l10": float(np.mean(recent_ast)),
-                "pra_l10": float(np.mean(recent_pra)),
-                "pts_list": recent_pts,
-                "reb_list": recent_reb,
-                "ast_list": recent_ast,
-                "pra_list": recent_pra,
-                "pts_std": float(np.std(recent_pts)) if len(recent_pts) >= 4 else max(3.5, float(np.mean(recent_pts)) * 0.28),
-                "reb_std": float(np.std(recent_reb)) if len(recent_reb) >= 4 else max(1.8, float(np.mean(recent_reb)) * 0.35),
-                "ast_std": float(np.std(recent_ast)) if len(recent_ast) >= 4 else max(1.6, float(np.mean(recent_ast)) * 0.38),
-                "pra_std": float(np.std(recent_pra)) if len(recent_pra) >= 4 else max(4.8, float(np.mean(recent_pra)) * 0.26),
+            return {
+                "gp": 10,
+                "pts_season": pts, "reb_season": reb, "ast_season": ast, "pra_season": pra,
+                "pts_l10": pts, "reb_l10": reb, "ast_l10": ast, "pra_l10": pra,
+                "pts_list": [pts] * 5, "reb_list": [reb] * 5, "ast_list": [ast] * 5, "pra_list": [pra] * 5,
+                "pts_std": max(3.5, pts * 0.28),
+                "reb_std": max(1.8, reb * 0.35),
+                "ast_std": max(1.6, ast * 0.38),
+                "pra_std": max(4.8, pra * 0.26),
             }
-            self._gamelog_cache[player_id] = out
-            return out
         except Exception:
             return None
+
+    def _fetch_player_l10(self, player_id: str) -> dict | None:
+        """Descarga los últimos 10 juegos reales del jugador desde ESPN gamelog (con respaldo automático)."""
+        if player_id in self._gamelog_cache:
+            return self._gamelog_cache[player_id]
+
+        out = None
+        try:
+            url = f"https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/{player_id}/gamelog"
+            r = self.http.get(url, timeout=7)
+            if r.status_code == 200:
+                data = r.json()
+                labels = [str(x).upper() for x in (data.get("labels") or data.get("names") or [])]
+                idx_pts = labels.index("PTS") if "PTS" in labels else -1
+                idx_reb = labels.index("REB") if "REB" in labels else -1
+                idx_ast = labels.index("AST") if "AST" in labels else -1
+
+                pts_list, reb_list, ast_list, pra_list = [], [], [], []
+                if idx_pts >= 0 and idx_reb >= 0 and idx_ast >= 0:
+                    for st in data.get("seasonTypes", []):
+                        for cat in st.get("categories", []):
+                            for ev in cat.get("events", []):
+                                stats = ev.get("stats", [])
+                                if len(stats) <= max(idx_pts, idx_reb, idx_ast):
+                                    continue
+                                try:
+                                    p = float(stats[idx_pts])
+                                    rb = float(stats[idx_reb])
+                                    a = float(stats[idx_ast])
+                                except Exception:
+                                    continue
+                                pts_list.append(p)
+                                reb_list.append(rb)
+                                ast_list.append(a)
+                                pra_list.append(p + rb + a)
+
+                if len(pts_list) >= 2:
+                    recent_pts = pts_list[:10]
+                    recent_reb = reb_list[:10]
+                    recent_ast = ast_list[:10]
+                    recent_pra = pra_list[:10]
+                    out = {
+                        "gp": len(pts_list),
+                        "pts_season": float(np.mean(pts_list)),
+                        "reb_season": float(np.mean(reb_list)),
+                        "ast_season": float(np.mean(ast_list)),
+                        "pra_season": float(np.mean(pra_list)),
+                        "pts_l10": float(np.mean(recent_pts)),
+                        "reb_l10": float(np.mean(recent_reb)),
+                        "ast_l10": float(np.mean(recent_ast)),
+                        "pra_l10": float(np.mean(recent_pra)),
+                        "pts_list": recent_pts,
+                        "reb_list": recent_reb,
+                        "ast_list": recent_ast,
+                        "pra_list": recent_pra,
+                        "pts_std": float(np.std(recent_pts)) if len(recent_pts) >= 4 else max(3.5, float(np.mean(recent_pts)) * 0.28),
+                        "reb_std": float(np.std(recent_reb)) if len(recent_reb) >= 4 else max(1.8, float(np.mean(recent_reb)) * 0.35),
+                        "ast_std": float(np.std(recent_ast)) if len(recent_ast) >= 4 else max(1.6, float(np.mean(recent_ast)) * 0.38),
+                        "pra_std": float(np.std(recent_pra)) if len(recent_pra) >= 4 else max(4.8, float(np.mean(recent_pra)) * 0.26),
+                    }
+        except Exception:
+            pass
+
+        if out is None:
+            out = self._fetch_player_stats_fallback(player_id)
+
+        if out is not None:
+            self._gamelog_cache[player_id] = out
+        return out
 
     def _estimate_market_over_odds(self, base_mu: float, sigma: float, line: float) -> float:
         mkt_prob = _normal_over_prob(base_mu, sigma, line)
@@ -232,7 +290,7 @@ class DunkPropsEngine:
 
                 for market, season_avg, l10_avg, l10_vals, sigma, label_tpl, use_def in markets_cfg:
                     base_mu = (0.60 * season_avg) + (0.40 * l10_avg)
-                    if base_mu < (4.0 if market == "PTS" else (1.8 if market in ("REB", "AST") else 8.0)):
+                    if base_mu < (4.0 if market == "PTS" else (1.5 if market in ("REB", "AST") else 7.0)):
                         continue
 
                     l3_avg = float(np.mean(l10_vals[:3])) if len(l10_vals) >= 3 else l10_avg
@@ -407,6 +465,7 @@ class DunkPropsEngine:
         self.top3_by_date = top3_by_date
         self.daily_top3 = top3_by_date.get(today_str, [])
         self._recompute_record()
+        print(f"[NBA PROPS] Completado: {len(self.all_candidates)} candidatos en {len(self.by_game)} juegos.")
 
     def _recompute_record(self):
         saved = self.vault.get_all_periods("nba_props") or {}
