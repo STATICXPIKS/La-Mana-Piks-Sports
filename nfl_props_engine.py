@@ -5,6 +5,7 @@ import numpy as np
 from datetime import datetime, timedelta, timezone
 from season_vault import SeasonVault
 from odds_provider import OddsProvider, _norm_player_name
+from playoff_context import is_player_unavailable, compute_playoff_motivation
 
 ESPN_NFL_SLUGS = {
     "WAS": "wsh", "LAR": "lar", "JAX": "jax"
@@ -19,7 +20,6 @@ def _normal_over_prob(mu: float, sigma: float, line: float) -> float:
 
 
 def _poisson_over_prob(lam: float, line: float) -> float:
-    """Probabilidad P(X > line) usando Poisson (ideal para Anytime TD y conteos bajos)."""
     l = max(float(lam), 0.02)
     k_max = int(math.floor(float(line)))
     cdf = 0.0
@@ -50,16 +50,8 @@ def _build_lock_meta(prop: dict, now_utc: datetime, tz_mx: timezone) -> dict:
         raw_sig = f"{prop['game_id']}|{prop['player_id']}|{prop['market']}|{prop['line']}|{prop['prob']}|{prop['odds']}"
         lock_hash = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:6].upper()
         locked_at = now_utc.astimezone(tz_mx).strftime("%d %b · %I:%M %p CDMX").upper()
-        return {
-            "is_locked": True,
-            "locked_at": locked_at,
-            "lock_hash": lock_hash,
-        }
-    return {
-        "is_locked": False,
-        "locked_at": "",
-        "lock_hash": "",
-    }
+        return {"is_locked": True, "locked_at": locked_at, "lock_hash": lock_hash}
+    return {"is_locked": False, "locked_at": "", "lock_hash": ""}
 
 
 def _to_half_line(val: float) -> float:
@@ -86,61 +78,61 @@ class BlitzPropsEngine:
         self._gamelog_cache = {}
 
     def _fetch_team_top_players(self, abbr: str) -> list:
-        """Obtiene los jugadores clave ofensivos (1 QB, 2 RB, 2 WR, 1 TE) vía ESPN roster con foto real."""
-        if abbr in self._roster_cache:
-            return self._roster_cache[abbr]
+        """Obtiene los jugadores clave ofensivos disponibles (excluye OUT/DOUBTFUL/IR/SUSPENDED)."""
+        if abbr not in self._roster_cache:
+            slug = ESPN_NFL_SLUGS.get(abbr, abbr.lower())
+            team_imp = self.nfl.player_impact_map.get(abbr, {})
+            players = []
+            try:
+                url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams/{slug}/roster"
+                r = self.http.get(url, timeout=8)
+                if r.status_code == 200:
+                    raw_athletes = r.json().get("athletes", [])
+                    athletes = []
+                    for entry in raw_athletes:
+                        if isinstance(entry, dict) and "items" in entry:
+                            athletes.extend(entry["items"])
+                        elif isinstance(entry, dict):
+                            athletes.append(entry)
 
-        slug = ESPN_NFL_SLUGS.get(abbr, abbr.lower())
-        team_imp = self.nfl.player_impact_map.get(abbr, {})
-        players = []
-        try:
-            url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams/{slug}/roster"
-            r = self.http.get(url, timeout=8)
-            if r.status_code != 200:
-                return []
-            raw_athletes = r.json().get("athletes", [])
-            athletes = []
-            for entry in raw_athletes:
-                if isinstance(entry, dict) and "items" in entry:
-                    athletes.extend(entry["items"])
-                elif isinstance(entry, dict):
-                    athletes.append(entry)
+                    for ath in athletes:
+                        pos_obj = ath.get("position", {})
+                        pos = str(pos_obj.get("abbreviation", "")).upper() if isinstance(pos_obj, dict) else ""
+                        if pos not in ("QB", "RB", "WR", "TE"):
+                            continue
+                        pid = str(ath.get("id", "")).strip()
+                        name = ath.get("displayName") or ath.get("fullName") or ""
+                        if not pid or not name:
+                            continue
+                        hs_obj = ath.get("headshot", {})
+                        headshot = hs_obj.get("href", "") if isinstance(hs_obj, dict) else ""
+                        if not headshot:
+                            headshot = f"https://a.espncdn.com/i/headshots/nfl/players/full/{pid}.png"
+                        impact = float(team_imp.get(name.strip().lower(), 0.25 if pos != "QB" else 1.0))
+                        players.append({
+                            "player_id": pid,
+                            "player": name,
+                            "pos": pos,
+                            "headshot": headshot,
+                            "impact": impact,
+                        })
+            except Exception as e:
+                print(f"[NFL PROPS WARN] Roster {abbr}: {e}")
+            self._roster_cache[abbr] = players
 
-            for ath in athletes:
-                pos_obj = ath.get("position", {})
-                pos = str(pos_obj.get("abbreviation", "")).upper() if isinstance(pos_obj, dict) else ""
-                if pos not in ("QB", "RB", "WR", "TE"):
-                    continue
-                pid = str(ath.get("id", "")).strip()
-                name = ath.get("displayName") or ath.get("fullName") or ""
-                if not pid or not name:
-                    continue
-                hs_obj = ath.get("headshot", {})
-                headshot = hs_obj.get("href", "") if isinstance(hs_obj, dict) else ""
-                if not headshot:
-                    headshot = f"https://a.espncdn.com/i/headshots/nfl/players/full/{pid}.png"
-                impact = float(team_imp.get(name.strip().lower(), 0.25 if pos != "QB" else 1.0))
-                players.append({
-                    "player_id": pid,
-                    "player": name,
-                    "pos": pos,
-                    "headshot": headshot,
-                    "impact": impact,
-                })
-        except Exception as e:
-            print(f"[NFL PROPS WARN] Roster {abbr}: {e}")
-            return []
+        # Filtrar bajas EN CADA sincronización (por si un jugador se lesiona el mismo día)
+        available = [
+            p for p in self._roster_cache.get(abbr, [])
+            if not is_player_unavailable(p["player"], abbr, self.nfl.injuries)
+        ]
 
         picked = []
         for pos, limit in [("QB", 1), ("RB", 2), ("WR", 2), ("TE", 1)]:
-            grp = sorted([p for p in players if p["pos"] == pos], key=lambda x: x["impact"], reverse=True)
+            grp = sorted([p for p in available if p["pos"] == pos], key=lambda x: x["impact"], reverse=True)
             picked.extend(grp[:limit])
-
-        self._roster_cache[abbr] = picked
         return picked
 
     def _fetch_player_gamelog(self, player_id: str, pos: str) -> dict | None:
-        """Descarga los últimos juegos reales de ESPN gamelog para NFL."""
         if player_id in self._gamelog_cache:
             return self._gamelog_cache[player_id]
 
@@ -180,18 +172,12 @@ class BlitzPropsEngine:
                                 except Exception:
                                     return 0.0
 
-                            if i_pyds >= 0:
-                                pass_yds.append(_f(i_pyds))
-                            if i_ratt >= 0:
-                                rush_att.append(_f(i_ratt))
-                            if i_ryds >= 0:
-                                rush_yds.append(_f(i_ryds))
-                            if i_rec >= 0:
-                                rec.append(_f(i_rec))
-                            if i_recyds >= 0:
-                                rec_yds.append(_f(i_recyds))
-                            if i_td >= 0:
-                                tds.append(_f(i_td))
+                            if i_pyds >= 0: pass_yds.append(_f(i_pyds))
+                            if i_ratt >= 0: rush_att.append(_f(i_ratt))
+                            if i_ryds >= 0: rush_yds.append(_f(i_ryds))
+                            if i_rec >= 0: rec.append(_f(i_rec))
+                            if i_recyds >= 0: rec_yds.append(_f(i_recyds))
+                            if i_td >= 0: tds.append(_f(i_td))
         except Exception:
             pass
 
@@ -246,6 +232,9 @@ class BlitzPropsEngine:
             f_pass_def = float(np.clip(1.0 + (opp_def_pass * 0.45), 0.90, 1.12))
             f_rush_def = float(np.clip(1.0 + (opp_def_rush * 0.45), 0.90, 1.12))
 
+            mot = compute_playoff_motivation(self.nfl.team_stats, "nfl", team_abbr)
+            f_mot = 1.0 + (mot["pts_adj"] * 0.02)
+
             team_logo = game.get("home_logo", "") if side == "home" else game.get("away_logo", "")
             team_name = self.nfl.team_stats.get(team_abbr, {}).get("name", team_abbr)
 
@@ -257,25 +246,24 @@ class BlitzPropsEngine:
                     continue
 
                 p_norm = _norm_player_name(pl["player"])
-                markets_cfg = []
                 if pos == "QB":
                     markets_cfg = [
-                        ("PASS_YDS", gl["pass_yds"], "Over {line} Yds Pase", "normal", f_pass_def * f_wind_pass, 120.0),
-                        ("RUSH_YDS", gl["rush_yds"], "Over {line} Yds Tierra", "normal", f_rush_def * f_wind_rush, 10.0),
-                        ("RUSH_ATT", gl["rush_att"], "Over {line} Intentos Carrera", "normal", f_rush_def * f_wind_rush, 2.5),
+                        ("PASS_YDS", gl["pass_yds"], "Over {line} Yds Pase", "normal", f_pass_def * f_wind_pass * f_mot, 120.0),
+                        ("RUSH_YDS", gl["rush_yds"], "Over {line} Yds Tierra", "normal", f_rush_def * f_wind_rush * f_mot, 10.0),
+                        ("RUSH_ATT", gl["rush_att"], "Over {line} Intentos Carrera", "normal", f_rush_def * f_wind_rush * f_mot, 2.5),
                     ]
                 elif pos == "RB":
                     markets_cfg = [
-                        ("RUSH_YDS", gl["rush_yds"], "Over {line} Yds Tierra", "normal", f_rush_def * f_wind_rush, 20.0),
-                        ("RUSH_ATT", gl["rush_att"], "Over {line} Intentos Carrera", "normal", f_rush_def * f_wind_rush, 6.0),
-                        ("REC", gl["rec"], "Over {line} Recepciones", "normal", f_pass_def * f_wind_pass, 1.2),
-                        ("TD", gl["td"], "Anota Touchdown (Anytime TD)", "poisson", (f_rush_def + f_pass_def) / 2.0, 0.25),
+                        ("RUSH_YDS", gl["rush_yds"], "Over {line} Yds Tierra", "normal", f_rush_def * f_wind_rush * f_mot, 20.0),
+                        ("RUSH_ATT", gl["rush_att"], "Over {line} Intentos Carrera", "normal", f_rush_def * f_wind_rush * f_mot, 6.0),
+                        ("REC", gl["rec"], "Over {line} Recepciones", "normal", f_pass_def * f_wind_pass * f_mot, 1.2),
+                        ("TD", gl["td"], "Anota Touchdown (Anytime TD)", "poisson", ((f_rush_def + f_pass_def) / 2.0) * f_mot, 0.25),
                     ]
-                else:  # WR / TE
+                else:
                     markets_cfg = [
-                        ("REC_YDS", gl["rec_yds"], "Over {line} Yds Recepción", "normal", f_pass_def * f_wind_pass, 18.0),
-                        ("REC", gl["rec"], "Over {line} Recepciones", "normal", f_pass_def * f_wind_pass, 1.8),
-                        ("TD", gl["td"], "Anota Touchdown (Anytime TD)", "poisson", f_pass_def, 0.22),
+                        ("REC_YDS", gl["rec_yds"], "Over {line} Yds Recepción", "normal", f_pass_def * f_wind_pass * f_mot, 18.0),
+                        ("REC", gl["rec"], "Over {line} Recepciones", "normal", f_pass_def * f_wind_pass * f_mot, 1.8),
+                        ("TD", gl["td"], "Anota Touchdown (Anytime TD)", "poisson", f_pass_def * f_mot, 0.22),
                     ]
 
                 for market, st, label_tpl, dist_type, mult, min_mu in markets_cfg:
@@ -331,6 +319,7 @@ class BlitzPropsEngine:
                         "fair_odds": fair_odds,
                         "odds": est_odds,
                         "odds_source": odds_source,
+                        "motivation_tag": mot["tag"],
                         "ev_pct": ev_pct,
                         "status": game["status"],
                         "audit_status": "PENDING",
@@ -368,15 +357,9 @@ class BlitzPropsEngine:
         now_utc = datetime.now(timezone.utc)
         tz_mx = timezone(timedelta(hours=-6))
         games_all = self.nfl.upcoming_predictions or []
-        props_odds_map = self.odds_provider.get_player_props_map(
-            "nfl",
-            has_upcoming_games=len(games_all) > 0,
-        )
+        props_odds_map = self.odds_provider.get_player_props_map("nfl", has_upcoming_games=len(games_all) > 0)
 
-        all_cands = []
-        by_game = {}
-        cands_by_week = {}
-
+        all_cands, by_game, cands_by_week = [], {}, {}
         for g in games_all:
             gid = str(g["game_id"])
             w_str = f"W{g.get('week', '')}"
@@ -384,8 +367,7 @@ class BlitzPropsEngine:
             all_cands.extend(g_props)
             cands_by_week.setdefault(w_str, []).extend(g_props)
 
-            h_abbr = g["home_team"]
-            a_abbr = g["away_team"]
+            h_abbr, a_abbr = g["home_team"], g["away_team"]
 
             def pick_team_top3(team_code):
                 pool = [p for p in g_props if p["team"] == team_code and p["prob"] >= 55.0 and p["odds"] >= 1.43]
@@ -410,16 +392,12 @@ class BlitzPropsEngine:
             final_top3 = self._pick_diversified_top3(w_cands)
             top3_by_date[w_str] = final_top3
             if final_top3:
-                self.vault.save_period_snapshot("nfl_props", w_str, {
-                    "date_key": w_str,
-                    "label": w_str,
-                    "top3": final_top3,
-                })
+                self.vault.save_period_snapshot("nfl_props", w_str, {"date_key": w_str, "label": w_str, "top3": final_top3})
 
         self.top3_by_date = top3_by_date
         self.daily_top3 = next(iter(top3_by_date.values()), [])
         self._recompute_record()
-        print(f"[NFL PROPS] Completado: {len(self.all_candidates)} candidatos en {len(self.by_game)} juegos.")
+        print(f"[NFL PROPS] Completado (con bajas y playoffs): {len(self.all_candidates)} candidatos en {len(self.by_game)} juegos.")
 
     def _recompute_record(self):
         saved = self.vault.get_all_periods("nfl_props") or {}
@@ -429,21 +407,12 @@ class BlitzPropsEngine:
             blk = saved[d_key]
             for p in blk.get("top3", []):
                 st = p.get("audit_status", "PENDING")
-                if st == "WIN":
-                    wins += 1
-                    total += 1
-                elif st == "LOSS":
-                    losses += 1
-                    total += 1
-                elif st == "PUSH":
-                    pushes += 1
+                if st == "WIN": wins += 1; total += 1
+                elif st == "LOSS": losses += 1; total += 1
+                elif st == "PUSH": pushes += 1
             days_list.append(blk)
-
         self.audit_days = days_list
         self.summary_record = {
-            "wins": wins,
-            "losses": losses,
-            "pushes": pushes,
-            "total": total,
+            "wins": wins, "losses": losses, "pushes": pushes, "total": total,
             "win_rate": round((wins / total) * 100.0, 1) if total > 0 else 0.0,
         }
