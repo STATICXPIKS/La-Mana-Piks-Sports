@@ -217,8 +217,8 @@ class BlitzEngine:
                                 val = np.clip((p_epa + 0.12) * 14.0, 1.2, 4.2)
                                 impact_map[team][str(pname).strip().lower()] = round(float(val), 2)
                         elif pos in ("WR", "TE", "RB"):
-                            rec_share = (float(pgrp["receiving_yards"].sum()) / team_rec_yds) if "receiving_yards" in pgrp.columns else 0.0
-                            rush_share = (float(pgrp["carries"].sum()) / max(rush_att, 1.0)) if "carries" in pgrp.columns else 0.0
+                            rec_share = (float(pgrp["receiving_yards"].sum()) / team_rec_yds) if "receiving_yards" in grp.columns else 0.0
+                            rush_share = (float(pgrp["carries"].sum()) / max(rush_att, 1.0)) if "carries" in grp.columns else 0.0
                             tot_share = (rec_share * 0.75) + (rush_share * 0.65)
                             val = np.clip(tot_share * 4.5, 0.15, 1.85)
                             impact_map[team][str(pname).strip().lower()] = round(float(val), 2)
@@ -802,11 +802,6 @@ class BlitzEngine:
         ml_a_odds = sim.get("ml_away_odds")
         ml_imp_h = min(88.0, max(12.0, 50.0 - sp_h * 3.1))
 
-        # Penalización fuerte a líneas Alt para priorizar siempre ML, Spread y Total principales
-        def rank_score(c: dict) -> float:
-            alt_pen = 5.5 if "Alt" in c.get("label", "") else 0.0
-            return (c["prob"] * 0.55) + (max(c["edge"], 0.0) * 2.1) - alt_pen
-
         ml_cands = []
         if ml_h_odds and float(ml_h_odds) >= 1.47:
             ml_cands.append({
@@ -887,13 +882,41 @@ class BlitzEngine:
                         "prob": pun, "odds": o_un, "edge": calc_ev(pun, o_un),
                     })
 
-        all_cands = ml_cands + sp_cands + tot_cands
-        viable = [c for c in all_cands if c["prob"] >= 58.0 and (not c["odds"] or float(c["odds"]) >= 1.47)]
-        if viable:
-            return max(viable, key=rank_score)
+        # Regla cuantitativa de 2 pasos (sin alt_pen fijo):
+        def base_score(c: dict) -> float:
+            return (c["prob"] * 0.55) + (max(c["edge"], 0.0) * 2.1)
 
-        fallback_pool = [c for c in all_cands if not c["odds"] or float(c["odds"]) >= 1.47] or all_cands
-        return max(fallback_pool, key=rank_score)
+        all_cands = ml_cands + sp_cands + tot_cands
+        main_cands = [c for c in all_cands if "Alt" not in c.get("label", "")]
+        alt_cands = [c for c in all_cands if "Alt" in c.get("label", "")]
+
+        main_viable = [c for c in main_cands if c["prob"] >= 58.0 and (not c["odds"] or float(c["odds"]) >= 1.47)]
+        best_main = max(main_viable, key=base_score) if main_viable else (
+            max([c for c in main_cands if not c["odds"] or float(c["odds"]) >= 1.47] or main_cands, key=base_score)
+            if main_cands else None
+        )
+
+        # Una línea Alt SOLO entra si mejora el EV o aporta +3.0% de probabilidad real con cuota >= 1.50
+        qualified_alts = [
+            c for c in alt_cands
+            if c["prob"] >= 58.0
+            and c.get("odds")
+            and float(c["odds"]) >= 1.50
+            and (
+                best_main is None
+                or c["edge"] > best_main["edge"]
+                or c["prob"] >= (best_main["prob"] + 3.0)
+            )
+        ]
+
+        if qualified_alts:
+            best_alt = max(qualified_alts, key=base_score)
+            if best_main is None or base_score(best_alt) >= base_score(best_main):
+                return best_alt
+
+        if best_main:
+            return best_main
+        return max(all_cands, key=base_score)
 
     def _eval_pick_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
         if status != "post":
