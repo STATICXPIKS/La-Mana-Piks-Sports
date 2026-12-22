@@ -90,7 +90,6 @@ class FrostEngine:
             "last_calibrated": datetime.now(timezone.utc).isoformat(),
             "calibration_log": [],
         })
-        # Garantizar tope máximo de LightGBM al 30% (mínimo 70% estructural)
         if float(self.state.get("weight_ml", 0.28)) > 0.30:
             self.state["weight_ml"] = 0.30
             self.state["weight_poisson"] = 0.70
@@ -161,7 +160,6 @@ class FrostEngine:
                         "backup": {"name": "Suplente NHL", "gs": 1, "sv_pct": round(max(0.875, s["sv_pct"] - 0.015), 3), "gaa": round(s["gaa"] + 0.42, 2)},
                     }
 
-                # Impacto real de skaters por puntos por partido (P/GP)
                 for sk in res.get("skaters", []):
                     gp = max(int(sk.get("gamesPlayed", 0) or 0), 1)
                     pts = int(sk.get("points", 0) or 0)
@@ -170,7 +168,6 @@ class FrostEngine:
                     full_name = f"{fn} {ln}".strip().lower()
                     if full_name:
                         p_gp = pts / gp
-                        # Conversión realista: 1.2 P/GP ≈ 0.28 goles de impacto; 0.15 P/GP ≈ 0.03 goles
                         skater_impacts[abbr][full_name] = round(float(np.clip(p_gp * 0.23, 0.02, 0.30)), 3)
             except Exception:
                 continue
@@ -347,7 +344,6 @@ class FrostEngine:
             ml_margin = self.model_margin.predict(val[features])
             pois_margin = (val["elo_diff"] / 150.0) + hia + (val["xgf_diff"] + val["xga_diff"]) * 0.45
 
-            # Límite estricto: LightGBM <= 30%, Estructural >= 70%
             best_w = 0.72
             best_mae = 999.0
             for w in np.linspace(0.70, 0.85, 7):
@@ -408,7 +404,6 @@ class FrostEngine:
             f"https://a.espncdn.com/i/headshots/nhl/players/full/{ath_id}.png" if ath_id else ""
         )
 
-        # Impacto real desde NHL API (P/GP para skaters; porteros se resuelven por SV% real en _resolve_projected_goalie)
         if pos == "G":
             base = 0.0
         else:
@@ -549,8 +544,9 @@ class FrostEngine:
 
         h_special = (hs["pp_pct"] - as_["pk_pct"]) * 0.008
         a_special = (as_["pp_pct"] - hs["pk_pct"]) * 0.008
-        h_goalie_factor = (0.905 - a_goalie["sv_pct"]) * 14.5
-        a_goalie_factor = (0.905 - h_goalie["sv_pct"]) * 14.5
+        # Suavizado de impacto de porteros para evitar proyecciones infladas de 4.0+ goles
+        h_goalie_factor = (0.905 - a_goalie["sv_pct"]) * 9.0
+        a_goalie_factor = (0.905 - h_goalie["sv_pct"]) * 9.0
 
         hia = float(self.state.get("home_ice_adv", 0.18))
         lambda_home_pois = max(
@@ -590,14 +586,14 @@ class FrostEngine:
             lambda_home_ml = lambda_home_pois
             lambda_away_ml = lambda_away_pois
 
-        # Garantizar mínimo 70% estructural / máximo 30% LightGBM
         w_p = max(0.70, float(self.state.get("weight_poisson", 0.72)))
         w_m = round(1.0 - w_p, 2)
         raw_lam_h = (w_p * lambda_home_pois) + (w_m * lambda_home_ml)
         raw_lam_a = (w_p * lambda_away_pois) + (w_m * lambda_away_ml)
 
+        # Aplanado (shrinkage) para evitar sobreconfianza (ej. 72% en NHL)
         mean_lam = (raw_lam_h + raw_lam_a) / 2.0
-        half_diff = ((raw_lam_h - raw_lam_a) / 2.0) * 0.68
+        half_diff = ((raw_lam_h - raw_lam_a) / 2.0) * 0.52
         raw_lam_h = mean_lam + half_diff
         raw_lam_a = mean_lam - half_diff
 
@@ -707,7 +703,6 @@ class FrostEngine:
              "odds": sim.get("spread_away_odds"), "edge": calc_ev(sim["prob_away_pl"], sim.get("spread_away_odds"), 100.0 - pl_imp_h)},
         ]
 
-        # Totales base convertidos a .5 para evitar PUSH en números enteros
         ov_line = _to_hook_half(mkt_tot, push_up=False)
         un_line = _to_hook_half(mkt_tot, push_up=True)
         cands.extend([
@@ -717,7 +712,6 @@ class FrostEngine:
              "odds": sim.get("under_odds"), "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38)},
         ])
 
-        # Líneas alternativas con colchón (Over 5.5 / Under 6.5) y tope de cuota >= 1.47
         if mkt_tot >= 6.0 and sim.get("prob_over_55", 0) >= 58.0:
             base_ov = sim.get("over_odds") or 1.91
             alt_ov_odds = round(max(1.47, min(1.75, base_ov - 0.25)), 2)
@@ -743,13 +737,16 @@ class FrostEngine:
                 "edge": calc_ev(sim["prob_under_65"], alt_un_odds, 59.5),
             })
 
-        # Regla estricta: priorizar mercados >= 58% y cuota >= 1.47
+        def rank_score(c: dict) -> float:
+            alt_pen = 4.5 if "Alt" in c.get("label", "") else 0.0
+            return (c["prob"] * 0.65) + (max(c["edge"], 0.0) * 1.4) - alt_pen
+
         viable = [c for c in cands if c["prob"] >= 58.0 and (not c["odds"] or c["odds"] >= 1.47)]
         if viable:
-            return max(viable, key=lambda x: x["prob"] * 0.72 + max(x["edge"], 0.0) * 1.1)
+            return max(viable, key=rank_score)
 
         fallback_pool = [c for c in cands if not c["odds"] or c["odds"] >= 1.47] or cands
-        return max(fallback_pool, key=lambda x: x["prob"])
+        return max(fallback_pool, key=rank_score)
 
     def _eval_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
         if status != "post":
@@ -771,7 +768,6 @@ class FrostEngine:
             return "WIN" if won else "LOSS"
 
     def _score_parlay_leg(self, game: dict) -> float:
-        """Sin sesgo artificial hacia underdogs (+1.5 PL)."""
         bp = game["best_pick"]
         sim = game.get("simulation", {})
         prob = float(bp.get("prob", 50.0))
@@ -787,7 +783,6 @@ class FrostEngine:
         return round(score, 2)
 
     def _build_daily_parlays(self, games_list: list, date_label: str):
-        # Regla estricta: bloquear cualquier pick < 58% en parlays
         eligible = [g for g in (games_list or []) if float(g["best_pick"].get("prob", 0.0)) >= 58.0]
         if len(eligible) < 2:
             return {"confiable": None, "arriesgado": None}
