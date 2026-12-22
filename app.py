@@ -7,11 +7,13 @@ from nfl_engine import BlitzEngine
 from nhl_engine import FrostEngine
 from nba_engine import DunkEngine
 from nhl_props_engine import FrostPropsEngine
+from nba_props_engine import DunkPropsEngine
 
 nfl = BlitzEngine()
 nhl = FrostEngine()
 nba = DunkEngine()
 nhl_props = FrostPropsEngine(nhl)
+nba_props = DunkPropsEngine(nba)
 scheduler = BackgroundScheduler()
 is_warming_up = False
 
@@ -23,7 +25,11 @@ def sync_all_sports():
     try:
         nhl_props.sync_daily_props()
     except Exception as e:
-        print(f"[PROPS SYNC ERROR] {e}")
+        print(f"[NHL PROPS SYNC ERROR] {e}")
+    try:
+        nba_props.sync_daily_props()
+    except Exception as e:
+        print(f"[NBA PROPS SYNC ERROR] {e}")
 
 
 def retrain_all_sports():
@@ -38,7 +44,11 @@ def retrain_all_sports():
         try:
             nhl_props.sync_daily_props()
         except Exception as e:
-            print(f"[PROPS RETRAIN ERROR] {e}")
+            print(f"[NHL PROPS RETRAIN ERROR] {e}")
+        try:
+            nba_props.sync_daily_props()
+        except Exception as e:
+            print(f"[NBA PROPS RETRAIN ERROR] {e}")
     finally:
         is_warming_up = False
 
@@ -171,7 +181,7 @@ def recalibrate_nhl():
     try:
         nhl_props.sync_daily_props()
     except Exception as e:
-        print(f"[PROPS RECALIBRATE ERROR] {e}")
+        print(f"[NHL PROPS RECALIBRATE ERROR] {e}")
     return {"status": "RECALIBRATED", "state": nhl.state}
 
 
@@ -190,6 +200,24 @@ def get_nba_dashboard():
         "teams": teams_sorted,
         "injuries": nba.injuries,
         "news": nba.news,
+        "props_top3": nba_props.daily_top3,
+        "props_top3_by_date": nba_props.top3_by_date,
+        "props_record": nba_props.summary_record,
+        "props_by_game": nba_props.by_game,
+        "props_audit_days": nba_props.audit_days,
+    }
+
+
+@app.get("/api/nba/props")
+def get_nba_props():
+    return {
+        "ready": len(nba_props.daily_top3) > 0 or len(nba_props.all_candidates) > 0,
+        "top3": nba_props.daily_top3,
+        "props_top3_by_date": nba_props.top3_by_date,
+        "by_game": nba_props.by_game,
+        "candidates": nba_props.all_candidates[:20],
+        "record": nba_props.summary_record,
+        "audit_days": nba_props.audit_days,
     }
 
 
@@ -209,4 +237,8 @@ def simulate_nba(
 @app.post("/api/nba/recalibrate")
 def recalibrate_nba():
     nba.run_full_pipeline()
+    try:
+        nba_props.sync_daily_props()
+    except Exception as e:
+        print(f"[NBA PROPS RECALIBRATE ERROR] {e}")
     return {"status": "RECALIBRATED", "state": nba.state}
