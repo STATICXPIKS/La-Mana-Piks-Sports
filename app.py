@@ -8,28 +8,51 @@ from nhl_engine import FrostEngine
 from nba_engine import DunkEngine
 from nhl_props_engine import FrostPropsEngine
 from nba_props_engine import DunkPropsEngine
+from nfl_props_engine import BlitzPropsEngine
 
 nfl = BlitzEngine()
 nhl = FrostEngine()
 nba = DunkEngine()
 nhl_props = FrostPropsEngine(nhl)
 nba_props = DunkPropsEngine(nba)
+nfl_props = BlitzPropsEngine(nfl)
 scheduler = BackgroundScheduler()
 is_warming_up = False
+
+
+def _run_nfl_props():
+    try:
+        print("[NFL PROPS] Iniciando sincronización...")
+        nfl_props.sync_daily_props()
+        print(f"[NFL PROPS] Listo -> {len(nfl_props.by_game)} juegos con props.")
+    except Exception as e:
+        print(f"[NFL PROPS ERROR] {e}")
+
+
+def _run_nhl_props():
+    try:
+        print("[NHL PROPS] Iniciando sincronización...")
+        nhl_props.sync_daily_props()
+        print(f"[NHL PROPS] Listo -> {len(nhl_props.by_game)} juegos con props.")
+    except Exception as e:
+        print(f"[NHL PROPS ERROR] {e}")
+
+
+def _run_nba_props():
+    try:
+        print("[NBA PROPS] Iniciando sincronización...")
+        nba_props.sync_daily_props()
+        print(f"[NBA PROPS] Listo -> {len(nba_props.by_game)} juegos con props.")
+    except Exception as e:
+        print(f"[NBA PROPS ERROR] {e}")
 
 
 def sync_all_sports():
     nfl.sync_live_schedule_and_audit()
     nhl.sync_live_schedule_and_audit()
     nba.sync_live_schedule_and_audit()
-    try:
-        nhl_props.sync_daily_props()
-    except Exception as e:
-        print(f"[NHL PROPS SYNC ERROR] {e}")
-    try:
-        nba_props.sync_daily_props()
-    except Exception as e:
-        print(f"[NBA PROPS SYNC ERROR] {e}")
+    for fn in (_run_nfl_props, _run_nhl_props, _run_nba_props):
+        threading.Thread(target=fn, daemon=True).start()
 
 
 def retrain_all_sports():
@@ -41,14 +64,11 @@ def retrain_all_sports():
         nfl.run_full_pipeline()
         nhl.run_full_pipeline()
         nba.run_full_pipeline()
-        try:
-            nhl_props.sync_daily_props()
-        except Exception as e:
-            print(f"[NHL PROPS RETRAIN ERROR] {e}")
-        try:
-            nba_props.sync_daily_props()
-        except Exception as e:
-            print(f"[NBA PROPS RETRAIN ERROR] {e}")
+        threads = [threading.Thread(target=fn, daemon=True) for fn in (_run_nfl_props, _run_nhl_props, _run_nba_props)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
     finally:
         is_warming_up = False
 
@@ -86,6 +106,11 @@ def health():
             "nhl": {"name": "FROST-IA", "version": nhl.state["version"], "mae": nhl.state["goals_mae"]},
             "nba": {"name": "DUNK-IA", "version": nba.state["version"], "mae": nba.state["spread_mae"]},
         },
+        "props_ready": {
+            "nfl": len(nfl_props.by_game),
+            "nhl": len(nhl_props.by_game),
+            "nba": len(nba_props.by_game),
+        },
     }
 
 
@@ -104,6 +129,24 @@ def get_nfl_dashboard():
         "teams": teams_sorted,
         "injuries": nfl.injuries,
         "news": nfl.news,
+        "props_top3": nfl_props.daily_top3,
+        "props_top3_by_date": nfl_props.top3_by_date,
+        "props_record": nfl_props.summary_record,
+        "props_by_game": nfl_props.by_game,
+        "props_audit_days": nfl_props.audit_days,
+    }
+
+
+@app.get("/api/nfl/props")
+def get_nfl_props():
+    return {
+        "ready": len(nfl_props.daily_top3) > 0 or len(nfl_props.all_candidates) > 0,
+        "top3": nfl_props.daily_top3,
+        "props_top3_by_date": nfl_props.top3_by_date,
+        "by_game": nfl_props.by_game,
+        "candidates": nfl_props.all_candidates[:20],
+        "record": nfl_props.summary_record,
+        "audit_days": nfl_props.audit_days,
     }
 
 
@@ -123,6 +166,7 @@ def simulate_nfl(
 @app.post("/api/nfl/recalibrate")
 def recalibrate_nfl():
     nfl.run_full_pipeline()
+    _run_nfl_props()
     return {"status": "RECALIBRATED", "state": nfl.state}
 
 
@@ -178,10 +222,7 @@ def simulate_nhl(
 @app.post("/api/nhl/recalibrate")
 def recalibrate_nhl():
     nhl.run_full_pipeline()
-    try:
-        nhl_props.sync_daily_props()
-    except Exception as e:
-        print(f"[NHL PROPS RECALIBRATE ERROR] {e}")
+    _run_nhl_props()
     return {"status": "RECALIBRATED", "state": nhl.state}
 
 
@@ -237,8 +278,5 @@ def simulate_nba(
 @app.post("/api/nba/recalibrate")
 def recalibrate_nba():
     nba.run_full_pipeline()
-    try:
-        nba_props.sync_daily_props()
-    except Exception as e:
-        print(f"[NBA PROPS RECALIBRATE ERROR] {e}")
+    _run_nba_props()
     return {"status": "RECALIBRATED", "state": nba.state}
