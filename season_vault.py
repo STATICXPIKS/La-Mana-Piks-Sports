@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 VAULT_FILENAME = "lmp_season_vault.json"
 LOCAL_VAULT_CACHE = "lmp_season_vault_local.json"
 
+ALL_DAY_SPORTS = ["nba", "nhl", "nhl_props", "nba_props", "nfl_props", "mlb_props"]
+
 
 def current_season_tag() -> str:
     now = datetime.now(timezone.utc)
@@ -48,12 +50,13 @@ class SeasonVault:
         return s
 
     def _default_payload(self) -> dict:
-        return {
+        payload = {
             "season": current_season_tag(),
-            "nba": {"games": {}, "days": {}},
-            "nhl": {"games": {}, "days": {}},
             "nfl": {"games": {}, "weeks": {}},
         }
+        for sp in ALL_DAY_SPORTS:
+            payload[sp] = {"games": {}, "days": {}}
+        return payload
 
     def _gist_headers(self) -> dict:
         return {
@@ -75,7 +78,7 @@ class SeasonVault:
         season = current_season_tag()
         if not isinstance(payload, dict) or payload.get("season") != season:
             payload = self._default_payload()
-        for sp in ["nba", "nhl"]:
+        for sp in ALL_DAY_SPORTS:
             payload.setdefault(sp, {"games": {}, "days": {}})
             payload[sp].setdefault("games", {})
             payload[sp].setdefault("days", {})
@@ -88,7 +91,6 @@ class SeasonVault:
         """Elimina únicamente los juegos pendientes de hoy/mañana congelados con ESPN/Línea Base
         sin tocar ningún día pasado ni auditoría finalizada."""
         changed = False
-        # IDs de juegos ya finalizados (06 DEC a 13 DEC) que nunca se deben tocar
         audited_ids = set()
         for sp in ["nba", "nhl"]:
             for day_blk in payload.get(sp, {}).get("days", {}).values():
@@ -144,7 +146,6 @@ class SeasonVault:
         except Exception as e:
             print(f"[VAULT-SB] Error leyendo Supabase: {e}")
 
-        # Si Supabase está vacío todavía, importa todo el historial del Gist automáticamente
         if not has_rows:
             print("[VAULT-SB] Migrando historial y auditorías desde Gist hacia Supabase...")
             gist_data = self._load_from_gist_or_local()
@@ -202,7 +203,7 @@ class SeasonVault:
     def _sync_full_to_supabase(self, payload: dict):
         g_batch = []
         p_batch = []
-        for sp in ["nba", "nhl", "nfl"]:
+        for sp in ["nfl"] + ALL_DAY_SPORTS:
             for gid, rec in payload.get(sp, {}).get("games", {}).items():
                 g_batch.append({"sport": sp, "game_id": str(gid), "data": rec})
             bucket = "weeks" if sp == "nfl" else "days"
@@ -305,9 +306,10 @@ class SeasonVault:
 
     def save_game(self, sport: str, game_id: str, record: dict, flush: bool = False):
         with self._lock:
-            if str(game_id) in self.data[sport]["games"]:
+            bucket_games = self.data.setdefault(sport, {"games": {}, "days": {}}).setdefault("games", {})
+            if str(game_id) in bucket_games:
                 return
-            self.data[sport]["games"][str(game_id)] = record
+            bucket_games[str(game_id)] = record
             if self.use_supabase:
                 self._upsert_game_supabase(sport, game_id, record)
             elif flush:
@@ -316,10 +318,11 @@ class SeasonVault:
     def save_period_snapshot(self, sport: str, period_key: str, snapshot: dict):
         bucket = "weeks" if sport == "nfl" else "days"
         with self._lock:
-            existing = self.data[sport][bucket].get(str(period_key))
-            if existing and existing.get("games"):
+            sport_bucket = self.data.setdefault(sport, {"games": {}, bucket: {}}).setdefault(bucket, {})
+            existing = sport_bucket.get(str(period_key))
+            if existing and existing.get("games") and not sport.endswith("_props"):
                 return
-            self.data[sport][bucket][str(period_key)] = snapshot
+            sport_bucket[str(period_key)] = snapshot
             if self.use_supabase:
                 self._upsert_period_supabase(sport, period_key, snapshot)
             else:
