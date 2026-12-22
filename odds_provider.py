@@ -18,7 +18,7 @@ SPORT_KEYS = {
 
 PROPS_MARKETS_BY_SPORT = {
     "nhl": "player_shots_on_goal,player_points,player_goals",
-    "nfl": "player_anytime_td,player_pass_yds,player_rush_yds,player_reception_yds",
+    "nfl": "player_anytime_td,player_pass_yds,player_rush_yds,player_rush_attempts,player_reception_yds,player_receptions",
     "nba": "player_points,player_rebounds,player_assists,player_points_rebounds_assists",
     "mlb": "player_hits,player_home_runs,pitcher_strikeouts",
 }
@@ -279,20 +279,6 @@ class OddsProvider:
         return True
 
     def get_player_props_map(self, sport: str, has_upcoming_games: bool = True, force_refresh: bool = False) -> dict:
-        """
-        Consulta Parlay API para player props de toda la liga (NHL, NFL, NBA, MLB)
-        con caché persistente de 4 horas y rotación automática de llaves.
-        Estructura devuelta:
-          {
-            "away_home": {
-              "player_name_norm": {
-                "SOG": {"line": 2.5, "over_odds": 1.87, "source": "DraftKings"},
-                "PTS": {"line": 0.5, "over_odds": 1.72, "source": "DraftKings"},
-                "PRA": {"line": 32.5, "over_odds": 1.91, "source": "DraftKings"},
-              }
-            }
-          }
-        """
         sport = sport.lower()
         sport_key = SPORT_KEYS.get(sport)
         markets = PROPS_MARKETS_BY_SPORT.get(sport)
@@ -382,7 +368,9 @@ class OddsProvider:
             "player_anytime_td": "TD",
             "player_pass_yds": "PASS_YDS",
             "player_rush_yds": "RUSH_YDS",
+            "player_rush_attempts": "RUSH_ATT",
             "player_reception_yds": "REC_YDS",
+            "player_receptions": "REC",
             "player_rebounds": "REB",
             "player_assists": "AST",
             "player_points_rebounds_assists": "PRA",
@@ -455,7 +443,6 @@ class OddsProvider:
 
         merged_map = {}
 
-        # NIVEL 1: The Odds API
         api_keys = self._get_api_keys()
         if (
             api_keys
@@ -523,7 +510,6 @@ class OddsProvider:
                 self.cache["paused_month"] = curr_month
                 self.cache["credits_remaining"] = 0
 
-        # NIVEL 2: Action Network API pública
         try:
             an_map = self._fetch_action_network_odds(sport)
             for k, v in an_map.items():
