@@ -10,6 +10,7 @@ import lightgbm as lgb
 from sklearn.metrics import mean_absolute_error
 from odds_provider import OddsProvider
 from season_vault import SeasonVault
+from playoff_context import compute_playoff_motivation
 
 NHL_STATE_FILE = "nhl_state.json"
 
@@ -539,6 +540,13 @@ class FrostEngine:
         h_b2b = -0.22 if h_is_b2b else 0.0
         a_b2b = -0.22 if a_is_b2b else 0.0
 
+        # Motivación / implicación de Playoffs (Eliminado / Comodín / Clasificado · Rotación)
+        h_mot = compute_playoff_motivation(self.team_stats, "nhl", home_team)
+        a_mot = compute_playoff_motivation(self.team_stats, "nhl", away_team)
+        h_mot_g = float(h_mot["pts_adj"])
+        a_mot_g = float(a_mot["pts_adj"])
+        mot_diff = h_mot_g - a_mot_g
+
         h_goalie = self._resolve_projected_goalie(home_team, h_is_b2b)
         a_goalie = self._resolve_projected_goalie(away_team, a_is_b2b)
 
@@ -557,6 +565,7 @@ class FrostEngine:
             + h_goalie_factor
             - h_inj_g
             + h_b2b
+            + h_mot_g
             + goalie_adj_home,
         )
         lambda_away_pois = max(
@@ -566,6 +575,7 @@ class FrostEngine:
             + a_goalie_factor
             - a_inj_g
             + a_b2b
+            + a_mot_g
             + goalie_adj_away,
         )
 
@@ -578,7 +588,7 @@ class FrostEngine:
                 "pp_pk_edge": (hs["pp_pct"] - as_["pk_pct"]) - (as_["pp_pct"] - hs["pk_pct"]),
                 "combined_xg": hs["xgf_pg"] + as_["xgf_pg"] + hs["xga_pg"] + as_["xga_pg"],
             }])
-            ml_m = float(self.model_margin.predict(X_p)[0]) - h_inj_g + a_inj_g + h_b2b - a_b2b + goalie_adj_home - goalie_adj_away
+            ml_m = float(self.model_margin.predict(X_p)[0]) - h_inj_g + a_inj_g + h_b2b - a_b2b + mot_diff + goalie_adj_home - goalie_adj_away
             ml_t = float(self.model_total.predict(X_p)[0]) - (h_inj_g + a_inj_g) * 0.5 + goalie_adj_home + goalie_adj_away
             lambda_home_ml = max(1.5, (ml_t + ml_m) / 2.0)
             lambda_away_ml = max(1.5, (ml_t - ml_m) / 2.0)
@@ -662,6 +672,8 @@ class FrostEngine:
             "prob_under_65": round(prob_under_65 * 100, 2),
             "home_b2b": h_is_b2b,
             "away_b2b": a_is_b2b,
+            "home_motivation": h_mot,
+            "away_motivation": a_mot,
             "home_goalie": h_goalie,
             "away_goalie": a_goalie,
             "home_injuries_top": [
@@ -737,7 +749,6 @@ class FrostEngine:
                 "edge": calc_ev(sim["prob_under_65"], alt_un_odds, 59.5),
             })
 
-        # Regla cuantitativa de 2 pasos (sin alt_pen fijo):
         def base_score(c: dict) -> float:
             return (c["prob"] * 0.65) + (max(c["edge"], 0.0) * 1.4)
 
@@ -750,7 +761,6 @@ class FrostEngine:
             if main_cands else None
         )
 
-        # Una línea Alt SOLO entra si mejora el EV o aporta +3.0% de probabilidad real con cuota >= 1.50
         qualified_alts = [
             c for c in alt_cands
             if c["prob"] >= 58.0
