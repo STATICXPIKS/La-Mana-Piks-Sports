@@ -96,7 +96,6 @@ class DunkEngine:
             "last_calibrated": datetime.now(timezone.utc).isoformat(),
             "calibration_log": [],
         })
-        # Garantizar tope máximo de LightGBM al 30% (mínimo 70% estructural)
         if float(self.state.get("weight_ml", 0.28)) > 0.30:
             self.state["weight_ml"] = 0.30
             self.state["weight_efficiency"] = 0.70
@@ -139,7 +138,6 @@ class DunkEngine:
             json.dump(self.state, f, indent=2)
 
     def fetch_player_stats_map(self):
-        """Obtiene PPG y MPG reales de jugadores NBA para calcular impacto individual real."""
         impacts = {}
         try:
             url = (
@@ -170,8 +168,6 @@ class DunkEngine:
                                 mpg = float(vals[0])
                             except Exception:
                                 pass
-                    # Impacto real combinado: producción (PPG) + carga de minutos (MPG)
-                    # Estrella (28 PPG, 35 min) -> ~3.8 pts | Rol (12 PPG, 22 min) -> ~1.5 pts | Banca (4 PPG, 9 min) -> ~0.3 pts
                     raw_imp = (ppg * 0.11) + (max(mpg - 8.0, 0.0) * 0.04)
                     impacts[name] = round(float(np.clip(raw_imp, 0.15, 4.50)), 2)
         except Exception as e:
@@ -352,7 +348,6 @@ class DunkEngine:
             ml_sp = self.model_spread.predict(val[features])
             eff_sp = (val["elo_diff"] / 28.0) + hca_pts + (val["net_rtg_diff"] * 0.45)
 
-            # Límite estricto: LightGBM <= 30%, Estructural >= 70%
             best_w = 0.72
             best_mae = 999.0
             for w in np.linspace(0.70, 0.85, 7):
@@ -414,7 +409,6 @@ class DunkEngine:
         if not name:
             return None
 
-        # Impacto real desde PPG / MPG de la temporada (sin constante fija de 2.6)
         name_low = name.strip().lower()
         real_base = self.player_impact_map.get(name_low)
         if real_base is None and name_low:
@@ -539,7 +533,6 @@ class DunkEngine:
                 else:
                     break
 
-        # Solo es 3-in-4 real cuando SÍ jugó ayer (B2B) y además tuvo otro juego en los últimos 3 días
         is_3in4 = is_b2b and games_last_3_days >= 2
         is_long_road = is_away_today and consecutive_away >= 3
 
@@ -596,7 +589,6 @@ class DunkEngine:
         if h_fat["is_3in4"] and a_fat["is_3in4"]:
             exp_pace -= 0.6
 
-        # Matchup real Ataque vs. Defensa (ORtg del equipo vs. DRtg del rival)
         h_off_exp = (hs["ortg"] + as_["drtg"]) / 2.0
         a_off_exp = (as_["ortg"] + hs["drtg"]) / 2.0
 
@@ -610,7 +602,6 @@ class DunkEngine:
         eff_away_pts = (a_off_exp / 100.0) * exp_pace - (hca / 2.0) - (a_inj_pts * 0.6) + (a_fat_pts * 0.5) + custom_adj_away
 
         eff_margin = eff_home_pts - eff_away_pts
-        # En el total, el suplente cubre parte del volumen pero con menor eficiencia (~30% de impacto real):
         inj_total_drag = (h_inj_pts + a_inj_pts) * 0.30
         eff_total = ((h_off_exp + a_off_exp) / 100.0) * exp_pace - inj_total_drag + custom_adj_home + custom_adj_away
 
@@ -629,7 +620,6 @@ class DunkEngine:
             ml_margin = eff_margin
             ml_total = eff_total
 
-        # Garantizar mínimo 70% estructural / máximo 30% LightGBM
         w_e = max(0.70, float(self.state.get("weight_efficiency", 0.72)))
         w_m = round(1.0 - w_e, 2)
         raw_margin = (w_e * eff_margin) + (w_m * ml_margin)
@@ -758,11 +748,13 @@ class DunkEngine:
         ml_a_odds = sim.get("ml_away_odds")
         ml_imp_h = min(88.0, max(12.0, 50.0 - sp_h * 3.1))
 
-        # Puntuación justa entre ML, Spread y Total:
-        # penaliza ligeramente los Alt comprados para que NO aplasten a ML/Totales limpios.
+        # Penalización fuerte a líneas Alt y a spreads grandes de underdog (riesgo de paliza)
         def rank_score(c: dict) -> float:
-            alt_pen = 3.2 if "Alt" in c.get("label", "") else 0.0
-            return (c["prob"] * 0.55) + (max(c["edge"], 0.0) * 2.1) - alt_pen
+            alt_pen = 5.5 if "Alt" in c.get("label", "") else 0.0
+            blowout_pen = 0.0
+            if c["market"] == "SPREAD" and float(c.get("line", 0.0)) > 8.5:
+                blowout_pen = 4.5
+            return (c["prob"] * 0.55) + (max(c["edge"], 0.0) * 2.1) - alt_pen - blowout_pen
 
         # ---- 1) MEJOR MONEYLINE (solo si paga >= 1.47) ----
         ml_cands = []
@@ -779,7 +771,7 @@ class DunkEngine:
                 "edge": calc_ev(sim["prob_away_win"], float(ml_a_odds), 100.0 - ml_imp_h),
             })
 
-        # ---- 2) MEJOR SPREAD (primero ve quién cubre la línea base del casino) ----
+        # ---- 2) MEJOR SPREAD (priorizando la línea principal del casino) ----
         sp_cands = []
         base_h_hook = _to_hook_half(sp_h, push_up=True)
         base_a_hook = _to_hook_half(sp_a, push_up=True)
@@ -787,33 +779,37 @@ class DunkEngine:
         base_pa = p_away_sp(base_a_hook)
 
         if base_ph >= base_pa:
-            for delta in [0.0, 1.0, 2.0]:
+            for delta in [0.0, 1.0]:
                 lh = round(base_h_hook + delta, 1)
                 is_base = delta == 0.0 and abs(lh - sp_h) < 1e-6
                 oh = sp_h_odds if is_base else alt_odds(sp_h_odds, abs(lh - sp_h))
                 tag = "" if is_base else " Alt"
                 ph = p_home_sp(lh)
+                if lh > 8.5:
+                    ph = min(ph, 61.9)  # Tope para que underdogs +9.5/+11.5 no salgan como ELITE
                 if oh >= 1.47:
                     sp_cands.append({
                         "market": "SPREAD", "side": home, "line": lh,
                         "label": f"{home} {lh:+g} (Spread{tag})",
-                        "prob": ph, "odds": oh, "edge": calc_ev(ph, oh),
+                        "prob": round(ph, 2), "odds": oh, "edge": calc_ev(ph, oh),
                     })
         else:
-            for delta in [0.0, 1.0, 2.0]:
+            for delta in [0.0, 1.0]:
                 la = round(base_a_hook + delta, 1)
                 is_base = delta == 0.0 and abs(la - sp_a) < 1e-6
                 oa = sp_a_odds if is_base else alt_odds(sp_a_odds, abs(la - sp_a))
                 tag = "" if is_base else " Alt"
                 pa = p_away_sp(la)
+                if la > 8.5:
+                    pa = min(pa, 61.9)
                 if oa >= 1.47:
                     sp_cands.append({
                         "market": "SPREAD", "side": away, "line": la,
                         "label": f"{away} {la:+g} (Spread{tag})",
-                        "prob": pa, "odds": oa, "edge": calc_ev(pa, oa),
+                        "prob": round(pa, 2), "odds": oa, "edge": calc_ev(pa, oa),
                     })
 
-        # ---- 3) MEJOR TOTAL (primero ve si gana Over o Under en la línea base) ----
+        # ---- 3) MEJOR TOTAL (priorizando línea principal del casino) ----
         tot_cands = []
         base_ov = _to_hook_half(tot_line, push_up=False)
         base_un = _to_hook_half(tot_line, push_up=True)
@@ -847,14 +843,13 @@ class DunkEngine:
                         "prob": pun, "odds": o_un, "edge": calc_ev(pun, o_un),
                     })
 
-        # Unir los 3 mercados y elegir el mejor por puntaje justo
         all_cands = ml_cands + sp_cands + tot_cands
         viable = [c for c in all_cands if c["prob"] >= 58.0 and (not c["odds"] or float(c["odds"]) >= 1.47)]
         if viable:
             return max(viable, key=rank_score)
 
         fallback_pool = [c for c in all_cands if not c["odds"] or float(c["odds"]) >= 1.47] or all_cands
-        return max(fallback_pool, key=lambda x: x["prob"])
+        return max(fallback_pool, key=rank_score)
 
     def _eval_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
         if status != "post":
@@ -876,7 +871,6 @@ class DunkEngine:
             return "WIN" if won else "LOSS"
 
     def _score_parlay_leg(self, game: dict) -> float:
-        """Sin sesgo artificial hacia underdogs (+Spread)."""
         bp = game["best_pick"]
         sim = game.get("simulation", {})
         prob = float(bp.get("prob", 50.0))
@@ -893,7 +887,6 @@ class DunkEngine:
         return round(score, 2)
 
     def _build_daily_parlays(self, games_list: list, date_label: str):
-        # Bloquear estrictamente cualquier pick con probabilidad < 58%
         eligible = [g for g in (games_list or []) if float(g["best_pick"].get("prob", 0.0)) >= 58.0]
         if len(eligible) < 2:
             return {"confiable": None, "arriesgado": None}
