@@ -10,6 +10,7 @@ import lightgbm as lgb
 from sklearn.metrics import mean_absolute_error
 from odds_provider import OddsProvider
 from season_vault import SeasonVault
+from playoff_context import compute_playoff_motivation
 
 NBA_STATE_FILE = "nba_state.json"
 
@@ -585,6 +586,11 @@ class DunkEngine:
         h_fat_pts = h_fat["pts_adj"]
         a_fat_pts = a_fat["pts_adj"]
 
+        # Motivación / implicación de Playoffs (Eliminado / Comodín / Clasificado · Rotación)
+        h_mot = compute_playoff_motivation(self.team_stats, "nba", home_team)
+        a_mot = compute_playoff_motivation(self.team_stats, "nba", away_team)
+        mot_diff = float(h_mot["pts_adj"]) - float(a_mot["pts_adj"])
+
         exp_pace = (hs["pace"] + as_["pace"]) / 2.0
         if h_fat["is_3in4"] and a_fat["is_3in4"]:
             exp_pace -= 0.6
@@ -598,8 +604,8 @@ class DunkEngine:
             altitude_bonus = 1.85 if (a_fat["is_b2b"] or a_fat["is_3in4"]) else 1.35
         hca = base_hca + altitude_bonus
 
-        eff_home_pts = (h_off_exp / 100.0) * exp_pace + (hca / 2.0) - (h_inj_pts * 0.6) + (h_fat_pts * 0.5) + custom_adj_home
-        eff_away_pts = (a_off_exp / 100.0) * exp_pace - (hca / 2.0) - (a_inj_pts * 0.6) + (a_fat_pts * 0.5) + custom_adj_away
+        eff_home_pts = (h_off_exp / 100.0) * exp_pace + (hca / 2.0) - (h_inj_pts * 0.6) + (h_fat_pts * 0.5) + (mot_diff / 2.0) + custom_adj_home
+        eff_away_pts = (a_off_exp / 100.0) * exp_pace - (hca / 2.0) - (a_inj_pts * 0.6) + (a_fat_pts * 0.5) - (mot_diff / 2.0) + custom_adj_away
 
         eff_margin = eff_home_pts - eff_away_pts
         inj_total_drag = (h_inj_pts + a_inj_pts) * 0.30
@@ -614,7 +620,7 @@ class DunkEngine:
                 "expected_pace": exp_pace,
                 "combined_rtg": (hs["ortg"] + as_["drtg"] + as_["ortg"] + hs["drtg"]) / 2.0,
             }])
-            ml_margin = float(self.model_spread.predict(X_p)[0]) + altitude_bonus - h_inj_pts + a_inj_pts + h_fat_pts - a_fat_pts + custom_adj_home - custom_adj_away
+            ml_margin = float(self.model_spread.predict(X_p)[0]) + altitude_bonus + mot_diff - h_inj_pts + a_inj_pts + h_fat_pts - a_fat_pts + custom_adj_home - custom_adj_away
             ml_total = float(self.model_total.predict(X_p)[0]) - (inj_total_drag * 0.5) + custom_adj_home + custom_adj_away
         else:
             ml_margin = eff_margin
@@ -687,6 +693,8 @@ class DunkEngine:
             "away_b2b": a_fat["is_b2b"],
             "home_fatigue": h_fat,
             "away_fatigue": a_fat,
+            "home_motivation": h_mot,
+            "away_motivation": a_mot,
             "altitude_bonus": round(altitude_bonus, 2),
             "home_injury_pts": round(h_inj_pts, 1),
             "away_injury_pts": round(a_inj_pts, 1),
@@ -748,7 +756,6 @@ class DunkEngine:
         ml_a_odds = sim.get("ml_away_odds")
         ml_imp_h = min(88.0, max(12.0, 50.0 - sp_h * 3.1))
 
-        # ---- 1) MONEYLINE (solo si paga >= 1.47) ----
         ml_cands = []
         if ml_h_odds and float(ml_h_odds) >= 1.47:
             ml_cands.append({
@@ -763,7 +770,6 @@ class DunkEngine:
                 "edge": calc_ev(sim["prob_away_win"], float(ml_a_odds), 100.0 - ml_imp_h),
             })
 
-        # ---- 2) SPREAD (priorizando la línea principal del casino) ----
         sp_cands = []
         base_h_hook = _to_hook_half(sp_h, push_up=True)
         base_a_hook = _to_hook_half(sp_a, push_up=True)
@@ -801,7 +807,6 @@ class DunkEngine:
                         "prob": round(pa, 2), "odds": oa, "edge": calc_ev(pa, oa),
                     })
 
-        # ---- 3) TOTAL (priorizando línea principal del casino) ----
         tot_cands = []
         base_ov = _to_hook_half(tot_line, push_up=False)
         base_un = _to_hook_half(tot_line, push_up=True)
@@ -835,7 +840,6 @@ class DunkEngine:
                         "prob": pun, "odds": o_un, "edge": calc_ev(pun, o_un),
                     })
 
-        # Regla cuantitativa de 2 pasos (sin alt_pen fijo):
         def base_score(c: dict) -> float:
             blowout_pen = 4.5 if (c["market"] == "SPREAD" and float(c.get("line", 0.0)) > 8.5) else 0.0
             return (c["prob"] * 0.55) + (max(c["edge"], 0.0) * 2.1) - blowout_pen
@@ -850,7 +854,6 @@ class DunkEngine:
             if main_cands else None
         )
 
-        # Una línea Alt SOLO entra si mejora el EV o aporta +3.0% de probabilidad real con cuota >= 1.50
         qualified_alts = [
             c for c in alt_cands
             if c["prob"] >= 58.0
