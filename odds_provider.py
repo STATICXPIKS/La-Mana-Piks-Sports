@@ -5,24 +5,36 @@ import requests
 from datetime import datetime, timezone, timedelta
 
 ODDS_CACHE_FILE = "odds_cache.json"
-CACHE_TTL_SECONDS = 10800  # 3 horas (máximo 4 rondas al día)
+PROPS_CACHE_FILE = "props_odds_cache.json"
+CACHE_TTL_SECONDS = 10800        # 3 horas para ML/Spread/Totales
+PROPS_CACHE_TTL_SECONDS = 14400  # 4 horas para Player Props (Parlay API)
 
 SPORT_KEYS = {
     "nba": "basketball_nba",
     "nhl": "icehockey_nhl",
     "nfl": "americanfootball_nfl",
+    "mlb": "baseball_mlb",
+}
+
+PROPS_MARKETS_BY_SPORT = {
+    "nhl": "player_shots_on_goal,player_points,player_goals",
+    "nfl": "player_anytime_td,player_pass_yds,player_rush_yds,player_reception_yds",
+    "nba": "player_points,player_rebounds,player_assists",
+    "mlb": "player_hits,player_home_runs,pitcher_strikeouts",
 }
 
 ESPN_CORE_PATHS = {
     "nba": "basketball/leagues/nba",
     "nhl": "hockey/leagues/nhl",
     "nfl": "football/leagues/nfl",
+    "mlb": "baseball/leagues/mlb",
 }
 
 ACTION_NET_LEAGUES = {
     "nba": "nba",
     "nhl": "nhl",
     "nfl": "nfl",
+    "mlb": "mlb",
 }
 
 ABBR_NORMALIZE = {
@@ -82,6 +94,10 @@ def _norm_code(abbr: str, sport: str = "") -> str:
     return ABBR_NORMALIZE.get(code, code)
 
 
+def _norm_player_name(name: str) -> str:
+    return " ".join(str(name or "").strip().lower().replace(".", "").split())
+
+
 def american_to_decimal(odds_val) -> float | None:
     if odds_val is None:
         return None
@@ -118,6 +134,9 @@ class OddsProvider:
         self.cache = self._load_cache()
         self.cache.setdefault("key_credits", {})
         self.cache.setdefault("active_key_idx", 0)
+        self.props_cache = self._load_props_cache()
+        self.props_cache.setdefault("active_key_idx", 0)
+        self.props_cache.setdefault("exhausted_keys", {})
 
     def _sb_headers(self, prefer: str = None) -> dict:
         h = {
@@ -130,7 +149,6 @@ class OddsProvider:
         return h
 
     def _load_cache(self) -> dict:
-        # 1) Prioridad: Supabase (sobrevive reinicios de Render)
         if self.use_supabase:
             try:
                 r = requests.get(
@@ -145,7 +163,6 @@ class OddsProvider:
             except Exception as e:
                 print(f"[WARN] OddsProvider no pudo leer caché de Supabase: {e}")
 
-        # 2) Respaldo: archivo local
         if os.path.exists(ODDS_CACHE_FILE):
             try:
                 with open(ODDS_CACHE_FILE, "r") as f:
@@ -179,6 +196,53 @@ class OddsProvider:
             except Exception as e:
                 print(f"[WARN] OddsProvider no pudo guardar caché en Supabase: {e}")
 
+    def _load_props_cache(self) -> dict:
+        if self.use_supabase:
+            try:
+                r = requests.get(
+                    f"{self.sb_url}/rest/v1/vault_periods?sport=eq.system&period_key=eq.props_odds_cache&select=data",
+                    headers=self._sb_headers(),
+                    timeout=8,
+                )
+                if r.status_code == 200:
+                    rows = r.json()
+                    if rows and isinstance(rows[0].get("data"), dict):
+                        return rows[0]["data"]
+            except Exception as e:
+                print(f"[WARN] OddsProvider no pudo leer props_odds_cache de Supabase: {e}")
+
+        if os.path.exists(PROPS_CACHE_FILE):
+            try:
+                with open(PROPS_CACHE_FILE, "r") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+
+        return {
+            "sports": {},
+            "active_key_idx": 0,
+            "exhausted_keys": {},
+            "paused_month": None,
+        }
+
+    def _save_props_cache(self):
+        try:
+            with open(PROPS_CACHE_FILE, "w") as f:
+                json.dump(self.props_cache, f, indent=2)
+        except Exception as e:
+            print(f"[WARN] No se pudo guardar props_odds_cache.json: {e}")
+
+        if self.use_supabase:
+            try:
+                requests.post(
+                    f"{self.sb_url}/rest/v1/vault_periods?on_conflict=sport,period_key",
+                    headers=self._sb_headers(prefer="resolution=merge-duplicates"),
+                    json=[{"sport": "system", "period_key": "props_odds_cache", "data": self.props_cache}],
+                    timeout=8,
+                )
+            except Exception as e:
+                print(f"[WARN] OddsProvider no pudo guardar props_odds_cache en Supabase: {e}")
+
     def _get_api_keys(self) -> list[str]:
         keys = []
         env_vars = [
@@ -195,14 +259,172 @@ class OddsProvider:
                 keys.append(val)
         return keys
 
+    def _get_parlay_api_keys(self) -> list[str]:
+        keys = []
+        for var_name in ["PARLAY_API_KEY", "PARLAY_API_KEYS", "PARLAY_API_KEY_2"]:
+            raw = os.environ.get(var_name, "").strip()
+            if not raw:
+                continue
+            for part in raw.split(","):
+                k = part.strip()
+                if k and k not in keys:
+                    keys.append(k)
+        return keys
+
     def _should_query_odds_api(self, sport: str, now_mx: datetime) -> bool:
-        # Ventana activa 10:00 AM a 9:00 PM CDMX (cubre toda la cartelera del día)
         if not (10 <= now_mx.hour <= 21):
             return False
-        # NFL: evita gastar créditos martes (1) y miércoles (2) cuando no hay partidos cercanos
         if sport == "nfl" and now_mx.weekday() in (1, 2):
             return False
         return True
+
+    def get_player_props_map(self, sport: str, has_upcoming_games: bool = True, force_refresh: bool = False) -> dict:
+        """
+        Consulta Parlay API para player props de toda la liga (NHL, NFL, NBA, MLB)
+        con caché persistente de 4 horas y rotación automática de llaves.
+        Estructura devuelta:
+          {
+            "away_home": {
+              "player_name_norm": {
+                "SOG": {"line": 2.5, "over_odds": 1.87, "source": "DraftKings"},
+                "PTS": {"line": 0.5, "over_odds": 1.72, "source": "DraftKings"},
+                "G":   {"line": 0.5, "over_odds": 2.45, "source": "DraftKings"},
+              }
+            }
+          }
+        """
+        sport = sport.lower()
+        sport_key = SPORT_KEYS.get(sport)
+        markets = PROPS_MARKETS_BY_SPORT.get(sport)
+        if not sport_key or not markets:
+            return {}
+
+        now_ts = time.time()
+        now_mx = datetime.now(timezone(timedelta(hours=-6)))
+        curr_month = now_mx.strftime("%Y-%m")
+
+        if self.props_cache.get("paused_month") and self.props_cache["paused_month"] != curr_month:
+            self.props_cache["paused_month"] = None
+            self.props_cache["exhausted_keys"] = {}
+            self.props_cache["active_key_idx"] = 0
+
+        entry = self.props_cache.get("sports", {}).get(sport, {})
+        cached_data = entry.get("data", {})
+        last_fetch = entry.get("fetched_at", 0)
+
+        if not force_refresh and cached_data and (now_ts - last_fetch) < PROPS_CACHE_TTL_SECONDS:
+            return cached_data
+
+        if not has_upcoming_games:
+            return cached_data
+
+        api_keys = self._get_parlay_api_keys()
+        if not api_keys or self.props_cache.get("paused_month") == curr_month:
+            return cached_data
+
+        total_keys = len(api_keys)
+        start_idx = int(self.props_cache.get("active_key_idx", 0)) % total_keys
+        all_exhausted = True
+        parsed_map = {}
+
+        for offset in range(total_keys):
+            idx = (start_idx + offset) % total_keys
+            api_key = api_keys[idx]
+            key_tag = f"parlay_{idx + 1}"
+
+            if self.props_cache.get("exhausted_keys", {}).get(key_tag) == curr_month:
+                continue
+
+            all_exhausted = False
+            try:
+                url = f"https://parlay-api.com/v1/sports/{sport_key}/props"
+                headers = {"X-API-Key": api_key, "Accept": "application/json"}
+                params = {
+                    "markets": markets,
+                    "bookmakers": "draftkings,fanduel,betmgm",
+                    "oddsFormat": "decimal",
+                }
+                resp = requests.get(url, headers=headers, params=params, timeout=12)
+
+                if resp.status_code in (401, 402, 429):
+                    self.props_cache.setdefault("exhausted_keys", {})[key_tag] = curr_month
+                    print(f"[ParlayAPI] Llave #{idx + 1} agotada/límite ({resp.status_code}). Rotando...")
+                    continue
+
+                if resp.status_code == 200:
+                    parsed_map = self._parse_parlay_props_response(resp.json(), sport)
+                    self.props_cache["active_key_idx"] = idx
+                    print(f"[ParlayAPI] Props {sport.upper()} OK con Llave #{idx + 1} ({len(parsed_map)} juegos).")
+                    break
+                else:
+                    print(f"[WARN] ParlayAPI HTTP {resp.status_code} ({sport}): {resp.text[:160]}")
+            except Exception as e:
+                print(f"[WARN] Error conectando ParlayAPI Llave #{idx + 1} ({sport}): {e}")
+
+        if all_exhausted:
+            self.props_cache["paused_month"] = curr_month
+
+        if parsed_map:
+            self.props_cache.setdefault("sports", {})[sport] = {
+                "fetched_at": now_ts,
+                "data": parsed_map,
+            }
+            self._save_props_cache()
+            return parsed_map
+
+        return cached_data
+
+    def _parse_parlay_props_response(self, payload, sport: str) -> dict:
+        market_code_map = {
+            "player_shots_on_goal": "SOG",
+            "player_points": "PTS",
+            "player_goals": "G",
+            "player_anytime_td": "TD",
+            "player_pass_yds": "PASS_YDS",
+            "player_rush_yds": "RUSH_YDS",
+            "player_reception_yds": "REC_YDS",
+            "player_rebounds": "REB",
+            "player_assists": "AST",
+            "player_hits": "HITS",
+            "player_home_runs": "HR",
+            "pitcher_strikeouts": "K",
+        }
+        events = payload if isinstance(payload, list) else (payload.get("data") or payload.get("events") or [])
+        out = {}
+
+        for ev in events:
+            h_abbr = _norm_code(TEAM_NAME_TO_ABBR.get(ev.get("home_team", ""), ev.get("home_team", "")), sport)
+            a_abbr = _norm_code(TEAM_NAME_TO_ABBR.get(ev.get("away_team", ""), ev.get("away_team", "")), sport)
+            if not h_abbr or not a_abbr:
+                continue
+            g_key = f"{a_abbr}_{h_abbr}"
+            game_bucket = out.setdefault(g_key, {})
+
+            for b in ev.get("bookmakers", []):
+                b_title = b.get("title") or b.get("key") or "Casino"
+                for m in b.get("markets", []):
+                    m_short = market_code_map.get(m.get("key", ""))
+                    if not m_short:
+                        continue
+                    for o in m.get("outcomes", []):
+                        o_name = str(o.get("name", "")).strip().lower()
+                        if o_name not in ("over", "yes", "sí", "si"):
+                            continue
+                        p_name = _norm_player_name(o.get("description") or o.get("player") or "")
+                        if not p_name:
+                            continue
+                        line = o.get("point")
+                        price = american_to_decimal(o.get("price"))
+                        if price is None:
+                            continue
+                        p_bucket = game_bucket.setdefault(p_name, {})
+                        if m_short not in p_bucket:
+                            p_bucket[m_short] = {
+                                "line": float(line) if line is not None else 0.5,
+                                "over_odds": price,
+                                "source": b_title,
+                            }
+        return out
 
     def get_sport_odds_map(self, sport: str, has_upcoming_games: bool = True) -> dict:
         sport = sport.lower()
@@ -232,7 +454,7 @@ class OddsProvider:
 
         merged_map = {}
 
-        # NIVEL 1: The Odds API (solo región 'us' = 3 créditos en vez de 9 + rotación de 3 llaves)
+        # NIVEL 1: The Odds API
         api_keys = self._get_api_keys()
         if (
             api_keys
@@ -300,7 +522,7 @@ class OddsProvider:
                 self.cache["paused_month"] = curr_month
                 self.cache["credits_remaining"] = 0
 
-        # NIVEL 2: Action Network API pública (gratis, 0 créditos)
+        # NIVEL 2: Action Network API pública
         try:
             an_map = self._fetch_action_network_odds(sport)
             for k, v in an_map.items():
@@ -456,7 +678,6 @@ class OddsProvider:
 
     @staticmethod
     def extract_espn_fallback(comp: dict, sport: str = "") -> dict:
-        """NIVEL 3: Respaldo ESPN Scoreboard + ESPN Core /odds con momio de referencia si hay línea."""
         odds = comp.get("odds", [{}])[0] if comp.get("odds") else {}
         h_ml = odds.get("homeTeamOdds", {}).get("moneyLine")
         a_ml = odds.get("awayTeamOdds", {}).get("moneyLine")
