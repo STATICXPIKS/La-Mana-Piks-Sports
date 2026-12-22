@@ -737,16 +737,40 @@ class FrostEngine:
                 "edge": calc_ev(sim["prob_under_65"], alt_un_odds, 59.5),
             })
 
-        def rank_score(c: dict) -> float:
-            alt_pen = 4.5 if "Alt" in c.get("label", "") else 0.0
-            return (c["prob"] * 0.65) + (max(c["edge"], 0.0) * 1.4) - alt_pen
+        # Regla cuantitativa de 2 pasos (sin alt_pen fijo):
+        def base_score(c: dict) -> float:
+            return (c["prob"] * 0.65) + (max(c["edge"], 0.0) * 1.4)
 
-        viable = [c for c in cands if c["prob"] >= 58.0 and (not c["odds"] or c["odds"] >= 1.47)]
-        if viable:
-            return max(viable, key=rank_score)
+        main_cands = [c for c in cands if "Alt" not in c.get("label", "")]
+        alt_cands = [c for c in cands if "Alt" in c.get("label", "")]
 
-        fallback_pool = [c for c in cands if not c["odds"] or c["odds"] >= 1.47] or cands
-        return max(fallback_pool, key=rank_score)
+        main_viable = [c for c in main_cands if c["prob"] >= 58.0 and (not c["odds"] or c["odds"] >= 1.47)]
+        best_main = max(main_viable, key=base_score) if main_viable else (
+            max([c for c in main_cands if not c["odds"] or c["odds"] >= 1.47] or main_cands, key=base_score)
+            if main_cands else None
+        )
+
+        # Una línea Alt SOLO entra si mejora el EV o aporta +3.0% de probabilidad real con cuota >= 1.50
+        qualified_alts = [
+            c for c in alt_cands
+            if c["prob"] >= 58.0
+            and c.get("odds")
+            and float(c["odds"]) >= 1.50
+            and (
+                best_main is None
+                or c["edge"] > best_main["edge"]
+                or c["prob"] >= (best_main["prob"] + 3.0)
+            )
+        ]
+
+        if qualified_alts:
+            best_alt = max(qualified_alts, key=base_score)
+            if best_main is None or base_score(best_alt) >= base_score(best_main):
+                return best_alt
+
+        if best_main:
+            return best_main
+        return max(cands, key=base_score)
 
     def _eval_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
         if status != "post":
