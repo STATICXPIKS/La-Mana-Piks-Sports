@@ -92,7 +92,6 @@ class BlitzEngine:
             "last_calibrated": datetime.now(timezone.utc).isoformat(),
             "calibration_log": [],
         })
-        # Garantizar tope máximo de LightGBM al 30% (mínimo 70% estructural)
         if float(self.state.get("weight_ml", 0.28)) > 0.30:
             self.state["weight_ml"] = 0.30
             self.state["weight_structural"] = 0.70
@@ -207,17 +206,14 @@ class BlitzEngine:
                     "pass_rate": pass_rate,
                 }
 
-                # Impacto individual real por jugador ofensivo (QB, WR, RB, TE)
                 if team in impact_map:
                     team_rec_yds = max(float(grp["receiving_yards"].sum()) if "receiving_yards" in grp.columns else 0.0, 1.0)
-                    team_rush_yds = max(float(grp["rushing_yards"].sum()) if "rushing_yards" in grp.columns else 0.0, 1.0)
                     for pname, pgrp in grp.groupby("player_display_name"):
                         pos = str(pgrp["position"].iloc[0]) if "position" in pgrp.columns else ""
                         if pos == "QB":
                             p_att = float(pgrp["attempts"].sum()) if "attempts" in pgrp.columns else 0.0
                             if p_att >= 10:
                                 p_epa = float(pgrp["passing_epa"].sum()) / max(p_att, 1.0) if "passing_epa" in pgrp.columns else 0.0
-                                # Impacto real de QB titular basado en EPA/play sobre nivel suplente (-0.12)
                                 val = np.clip((p_epa + 0.12) * 14.0, 1.2, 4.2)
                                 impact_map[team][str(pname).strip().lower()] = round(float(val), 2)
                         elif pos in ("WR", "TE", "RB"):
@@ -341,7 +337,6 @@ class BlitzEngine:
             ml_pred_spread = self.model_spread.predict(val_df[features])
             struct_pred_spread = (val_df["elo_diff"] / 25.0) + hfa_pts + (val_df["off_epa_diff"] + val_df["def_epa_diff"]) * 12.0
 
-            # Límite estricto: LightGBM <= 30%, Estructural >= 70%
             best_w = 0.72
             best_mae = 999.0
             for w in np.linspace(0.70, 0.85, 7):
@@ -410,7 +405,6 @@ class BlitzEngine:
             f"https://a.espncdn.com/i/headshots/nfl/players/full/{ath_id}.png" if ath_id else ""
         )
 
-        # Priorizar impacto real de nflverse (EPA / share de yardas y acarreos)
         team_imp = self.player_impact_map.get(team_abbr, {})
         name_low = name.strip().lower()
         real_base = team_imp.get(name_low)
@@ -662,7 +656,6 @@ class BlitzEngine:
             ml_margin = struct_margin
             ml_total = struct_total
 
-        # Garantizar mínimo 70% estructural / máximo 30% LightGBM
         w_s = max(0.70, float(self.state.get("weight_structural", 0.72)))
         w_m = round(1.0 - w_s, 2)
         raw_margin = (w_s * struct_margin) + (w_m * ml_margin)
@@ -809,13 +802,11 @@ class BlitzEngine:
         ml_a_odds = sim.get("ml_away_odds")
         ml_imp_h = min(88.0, max(12.0, 50.0 - sp_h * 3.1))
 
-        # Puntuación justa entre ML, Spread y Total:
-        # penaliza ligeramente los Alt comprados para que NO aplasten a ML/Totales limpios.
+        # Penalización fuerte a líneas Alt para priorizar siempre ML, Spread y Total principales
         def rank_score(c: dict) -> float:
-            alt_pen = 3.2 if "Alt" in c.get("label", "") else 0.0
+            alt_pen = 5.5 if "Alt" in c.get("label", "") else 0.0
             return (c["prob"] * 0.55) + (max(c["edge"], 0.0) * 2.1) - alt_pen
 
-        # ---- 1) MEJOR MONEYLINE (solo si paga >= 1.47) ----
         ml_cands = []
         if ml_h_odds and float(ml_h_odds) >= 1.47:
             ml_cands.append({
@@ -830,7 +821,6 @@ class BlitzEngine:
                 "edge": calc_ev(sim["prob_away_win"], float(ml_a_odds), 100.0 - ml_imp_h),
             })
 
-        # ---- 2) MEJOR SPREAD (primero ve quién cubre la línea base del casino) ----
         sp_cands = []
         base_h_hook = _to_hook_half(sp_h, push_up=True)
         base_a_hook = _to_hook_half(sp_a, push_up=True)
@@ -864,7 +854,6 @@ class BlitzEngine:
                         "prob": pa, "odds": oa, "edge": calc_ev(pa, oa),
                     })
 
-        # ---- 3) MEJOR TOTAL (primero ve si gana Over o Under en la línea base) ----
         tot_cands = []
         base_ov = _to_hook_half(tot_line, push_up=False)
         base_un = _to_hook_half(tot_line, push_up=True)
@@ -898,14 +887,13 @@ class BlitzEngine:
                         "prob": pun, "odds": o_un, "edge": calc_ev(pun, o_un),
                     })
 
-        # Unir los 3 mercados y elegir el mejor por puntaje justo
         all_cands = ml_cands + sp_cands + tot_cands
         viable = [c for c in all_cands if c["prob"] >= 58.0 and (not c["odds"] or float(c["odds"]) >= 1.47)]
         if viable:
             return max(viable, key=rank_score)
 
         fallback_pool = [c for c in all_cands if not c["odds"] or float(c["odds"]) >= 1.47] or all_cands
-        return max(fallback_pool, key=lambda x: x["prob"])
+        return max(fallback_pool, key=rank_score)
 
     def _eval_pick_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
         if status != "post":
@@ -921,7 +909,6 @@ class BlitzEngine:
             diff = (tot - line) if pick["side"] == "OVER" else (line - tot)
             return "WIN" if diff > 0 else ("PUSH" if diff == 0 else "LOSS")
         else:
-            # Corregido: empate exacto en Moneyline (ej. 13-13 en NFL) es PUSH, nunca LOSS
             if h_score == a_score:
                 return "PUSH"
             won = (h_score > a_score) if pick["side"] == h_abbr else (a_score > h_score)
@@ -936,7 +923,6 @@ class BlitzEngine:
             return True
 
     def _score_parlay_leg(self, game: dict) -> float:
-        """Sin sesgo artificial hacia underdogs (+Spread)."""
         bp = game["best_pick"]
         sim = game.get("simulation", {})
         prob = float(bp.get("prob", 50.0))
@@ -960,7 +946,6 @@ class BlitzEngine:
 
         weekend_games = [g for g in games_list if self._is_weekend_game(g.get("kickoff", ""))]
         pool_games = weekend_games if weekend_games else games_list
-        # Bloquear estrictamente cualquier pick con probabilidad < 58%
         eligible = [g for g in pool_games if float(g["best_pick"].get("prob", 0.0)) >= 58.0]
         if len(eligible) < 2:
             return {"confiable": None, "arriesgado": None}
@@ -1026,16 +1011,17 @@ class BlitzEngine:
         }
 
     def _should_lock_nfl_game(self, ko_mx: datetime, now_mx: datetime, sat_first_ko: datetime = None) -> bool:
+        """
+        Regla estricta CDMX:
+        - Domingo (wd == 6): se sella el SÁBADO a las 8:00 PM (20:00) CDMX.
+        - Lunes, Jueves, Viernes y Sábado: se sellan 4 horas antes de su kickoff.
+        """
         wd = ko_mx.weekday()
         if wd == 6:
             sat_date = (ko_mx - timedelta(days=1)).date()
-            lock_dt = datetime(sat_date.year, sat_date.month, sat_date.day, 15, 0, tzinfo=ko_mx.tzinfo)
+            lock_dt = datetime(sat_date.year, sat_date.month, sat_date.day, 20, 0, tzinfo=ko_mx.tzinfo)
             return now_mx >= lock_dt
-        elif wd == 5:
-            ref_ko = sat_first_ko if sat_first_ko is not None else ko_mx
-            return now_mx >= (ref_ko - timedelta(hours=4))
-        else:
-            return now_mx >= (ko_mx - timedelta(hours=4))
+        return now_mx >= (ko_mx - timedelta(hours=4))
 
     def _fetch_espn_week(self, week_num: int):
         url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=2&week={week_num}"
@@ -1046,15 +1032,6 @@ class BlitzEngine:
 
         tz_mx = timezone(timedelta(hours=-6))
         now_mx = datetime.now(tz_mx)
-        sat_kickoffs = []
-        for ev in events:
-            try:
-                dt_mx = datetime.fromisoformat(ev["date"].replace("Z", "+00:00")).astimezone(tz_mx)
-                if dt_mx.weekday() == 5:
-                    sat_kickoffs.append(dt_mx)
-            except Exception:
-                pass
-        sat_first_ko = min(sat_kickoffs) if sat_kickoffs else None
 
         out = []
         vault_dirty = False
@@ -1074,7 +1051,7 @@ class BlitzEngine:
                 ko_mx = datetime.fromisoformat(ev["date"].replace("Z", "+00:00")).astimezone(tz_mx)
             except Exception:
                 ko_mx = now_mx
-            should_lock_game = self._should_lock_nfl_game(ko_mx, now_mx, sat_first_ko)
+            should_lock_game = self._should_lock_nfl_game(ko_mx, now_mx)
 
             locked = self.vault.get_game("nfl", gid, f"{h_abbr}_{a_abbr}")
 
