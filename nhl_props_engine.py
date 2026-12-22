@@ -4,6 +4,7 @@ import requests
 import numpy as np
 from datetime import datetime, timedelta, timezone
 from season_vault import SeasonVault
+from odds_provider import OddsProvider, _norm_player_name
 
 
 def _poisson_over_prob(lam: float, line: float) -> float:
@@ -58,6 +59,7 @@ class FrostPropsEngine:
     def __init__(self, nhl_engine):
         self.nhl = nhl_engine
         self.vault = SeasonVault()
+        self.odds_provider = OddsProvider()
         self.http = requests.Session()
         self.http.headers.update({
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -136,12 +138,13 @@ class FrostPropsEngine:
         imp = min(0.90, max(0.20, mkt_prob))
         return round(max(1.20, (1.0 / imp) * 0.94), 2)
 
-    def _eval_game_props(self, game: dict, now_utc: datetime, tz_mx: timezone) -> list:
+    def _eval_game_props(self, game: dict, now_utc: datetime, tz_mx: timezone, props_odds_map: dict = None) -> list:
         sim = game.get("simulation", {})
         h_abbr = game["home_team"]
         a_abbr = game["away_team"]
         league_xga = max(float(self.nhl.league_avg_goals), 2.5)
         date_str = str(game.get("date_str", ""))
+        game_odds_bucket = (props_odds_map or {}).get(f"{a_abbr}_{h_abbr}", {})
 
         out_props = []
         for side, team_abbr, opp_abbr, opp_is_b2b, own_is_b2b, opp_goalie_key in [
@@ -169,8 +172,9 @@ class FrostPropsEngine:
                     continue
 
                 headshot = f"https://assets.nhle.com/mugs/nhl/latest/{sk['player_id']}.png"
+                p_norm = _norm_player_name(sk["player"])
 
-                for market, season_avg, l10_avg, l10_vals, line, label_tpl, use_goalie in [
+                for market, season_avg, l10_avg, l10_vals, default_line, label_tpl, use_goalie in [
                     ("SOG", sk["sog_pg"], l10["sog_l10"], l10["sog_list"], 2.5 if sk["sog_pg"] >= 2.6 else 1.5, "Over {line} Tiros (SOG)", False),
                     ("PTS", sk["pts_pg"], l10["pts_l10"], l10["pts_list"], 0.5, "Over {line} Puntos (PTS)", True),
                     ("G", sk["g_pg"], l10["g_l10"], l10["g_list"], 0.5, "Over {line} Goles (G)", True),
@@ -184,10 +188,21 @@ class FrostPropsEngine:
                         mult *= f_goalie
 
                     adj_lam = max(0.05, base_lam * mult)
-                    prob_val = _poisson_over_prob(adj_lam, line)
+
+                    # Prioridad: línea y momio REAL de Parlay API (caché 4h) -> Fallback Poisson
+                    real_prop = game_odds_bucket.get(p_norm, {}).get(market)
+                    if real_prop:
+                        final_line = float(real_prop["line"])
+                        est_odds = float(real_prop["over_odds"])
+                        odds_source = real_prop.get("source", "Parlay API")
+                    else:
+                        final_line = float(default_line)
+                        est_odds = self._estimate_market_over_odds(base_lam, final_line)
+                        odds_source = "Poisson (Estimado)"
+
+                    prob_val = _poisson_over_prob(adj_lam, final_line)
                     prob_pct = round(prob_val * 100.0, 2)
-                    hit_rate_l10 = round((sum(1 for v in l10_vals if v > line) / max(len(l10_vals), 1)) * 100.0, 1)
-                    est_odds = self._estimate_market_over_odds(base_lam, line)
+                    hit_rate_l10 = round((sum(1 for v in l10_vals if v > final_line) / max(len(l10_vals), 1)) * 100.0, 1)
                     fair_odds = round(1.0 / max(prob_val, 0.01), 2)
                     ev_pct = round(((prob_val * est_odds) - 1.0) * 100.0, 2)
 
@@ -205,8 +220,8 @@ class FrostPropsEngine:
                         "opp": opp_abbr,
                         "pos": sk["pos"],
                         "market": market,
-                        "line": line,
-                        "label": label_tpl.format(line=line),
+                        "line": final_line,
+                        "label": label_tpl.format(line=final_line),
                         "proj": round(adj_lam, 2),
                         "season_avg": round(season_avg, 2),
                         "l10_avg": round(l10_avg, 2),
@@ -214,6 +229,7 @@ class FrostPropsEngine:
                         "prob": prob_pct,
                         "fair_odds": fair_odds,
                         "odds": est_odds,
+                        "odds_source": odds_source,
                         "ev_pct": ev_pct,
                         "status": game["status"],
                         "audit_status": "PENDING",
@@ -263,6 +279,11 @@ class FrostPropsEngine:
         saved_periods = self.vault.get_all_periods("nhl_props") or {}
 
         games_all = self.nhl.upcoming_games or []
+        props_odds_map = self.odds_provider.get_player_props_map(
+            "nhl",
+            has_upcoming_games=len(games_all) > 0,
+        )
+
         all_cands = []
         by_game = {}
         cands_by_date = {}
@@ -275,7 +296,7 @@ class FrostPropsEngine:
                 k_dt = _parse_kickoff_utc(g.get("kickoff", ""))
                 label_by_date[d_str] = k_dt.astimezone(tz_mx).strftime("%d %b").upper() if k_dt else d_str
 
-            g_props = self._eval_game_props(g, now_utc, tz_mx)
+            g_props = self._eval_game_props(g, now_utc, tz_mx, props_odds_map=props_odds_map)
             all_cands.extend(g_props)
             cands_by_date.setdefault(d_str, []).extend(g_props)
 
