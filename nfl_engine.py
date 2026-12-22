@@ -10,6 +10,7 @@ import lightgbm as lgb
 from sklearn.metrics import mean_absolute_error
 from odds_provider import OddsProvider
 from season_vault import SeasonVault
+from playoff_context import compute_playoff_motivation
 
 NFL_STATE_FILE = "nfl_state.json"
 
@@ -597,6 +598,11 @@ class BlitzEngine:
         h_rest = self._compute_rest_profile(home_team, kickoff_iso)
         a_rest = self._compute_rest_profile(away_team, kickoff_iso)
 
+        # Motivación / implicación de Playoffs (Eliminado / Comodín / Clasificado · Rotación)
+        h_mot = compute_playoff_motivation(self.team_stats, "nfl", home_team)
+        a_mot = compute_playoff_motivation(self.team_stats, "nfl", away_team)
+        mot_diff = float(h_mot["pts_adj"]) - float(a_mot["pts_adj"])
+
         h_pass_share = float(hs.get("pass_rate", 57.5)) / 100.0
         a_pass_share = float(as_.get("pass_rate", 57.5)) / 100.0
 
@@ -624,6 +630,7 @@ class BlitzEngine:
             + hfa_pts
             + h_rest["pts_adj"]
             - a_rest["pts_adj"]
+            + mot_diff
             - h_inj_pts
             + a_inj_pts
             + custom_qb_adj_home
@@ -650,7 +657,7 @@ class BlitzEngine:
                 "combined_pa": hs["pa_pg"] + as_["pa_pg"],
                 "is_dome": 1 if roof in ["Dome", "Retractable"] else 0,
             }])
-            ml_margin = float(self.model_spread.predict(X_pred)[0]) + (splits_margin * 0.25) + h_rest["pts_adj"] - a_rest["pts_adj"] - h_inj_pts + a_inj_pts + custom_qb_adj_home - custom_qb_adj_away
+            ml_margin = float(self.model_spread.predict(X_pred)[0]) + (splits_margin * 0.25) + h_rest["pts_adj"] - a_rest["pts_adj"] + mot_diff - h_inj_pts + a_inj_pts + custom_qb_adj_home - custom_qb_adj_away
             ml_total = float(self.model_total.predict(X_pred)[0]) + weather_total_adj + (pass_clock_adj * 0.5) - (h_inj_pts + a_inj_pts) * 0.25 + custom_qb_adj_home + custom_qb_adj_away
         else:
             ml_margin = struct_margin
@@ -729,6 +736,8 @@ class BlitzEngine:
             "prob_under": round(prob_under * 100, 2),
             "home_rest": h_rest,
             "away_rest": a_rest,
+            "home_motivation": h_mot,
+            "away_motivation": a_mot,
             "splits": {
                 "home_pass_epa": hs.get("off_pass_epa", hs["off_epa"]),
                 "home_rush_epa": hs.get("off_rush_epa", hs["off_epa"]),
