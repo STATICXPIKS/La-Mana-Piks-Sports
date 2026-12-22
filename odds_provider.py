@@ -19,7 +19,7 @@ SPORT_KEYS = {
 PROPS_MARKETS_BY_SPORT = {
     "nhl": "player_shots_on_goal,player_points,player_goals",
     "nfl": "player_anytime_td,player_pass_yds,player_rush_yds,player_reception_yds",
-    "nba": "player_points,player_rebounds,player_assists",
+    "nba": "player_points,player_rebounds,player_assists,player_points_rebounds_assists",
     "mlb": "player_hits,player_home_runs,pitcher_strikeouts",
 }
 
@@ -288,7 +288,7 @@ class OddsProvider:
               "player_name_norm": {
                 "SOG": {"line": 2.5, "over_odds": 1.87, "source": "DraftKings"},
                 "PTS": {"line": 0.5, "over_odds": 1.72, "source": "DraftKings"},
-                "G":   {"line": 0.5, "over_odds": 2.45, "source": "DraftKings"},
+                "PRA": {"line": 32.5, "over_odds": 1.91, "source": "DraftKings"},
               }
             }
           }
@@ -385,6 +385,7 @@ class OddsProvider:
             "player_reception_yds": "REC_YDS",
             "player_rebounds": "REB",
             "player_assists": "AST",
+            "player_points_rebounds_assists": "PRA",
             "player_hits": "HITS",
             "player_home_runs": "HR",
             "pitcher_strikeouts": "K",
