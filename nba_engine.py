@@ -756,14 +756,15 @@ class DunkEngine:
         ml_a_odds = sim.get("ml_away_odds")
         ml_imp_h = min(88.0, max(12.0, 50.0 - sp_h * 3.1))
 
+        # ---- 1) MONEYLINE (solo si paga >= 1.47 y probabilidad >= 45%) ----
         ml_cands = []
-        if ml_h_odds and float(ml_h_odds) >= 1.47:
+        if ml_h_odds and float(ml_h_odds) >= 1.47 and sim["prob_home_win"] >= 45.0:
             ml_cands.append({
                 "market": "ML", "side": home, "label": f"{home} gana (ML)",
                 "prob": sim["prob_home_win"], "odds": float(ml_h_odds),
                 "edge": calc_ev(sim["prob_home_win"], float(ml_h_odds), ml_imp_h),
             })
-        if ml_a_odds and float(ml_a_odds) >= 1.47:
+        if ml_a_odds and float(ml_a_odds) >= 1.47 and sim["prob_away_win"] >= 45.0:
             ml_cands.append({
                 "market": "ML", "side": away, "label": f"{away} gana (ML)",
                 "prob": sim["prob_away_win"], "odds": float(ml_a_odds),
