@@ -657,8 +657,25 @@ class BlitzEngine:
                 "combined_pa": hs["pa_pg"] + as_["pa_pg"],
                 "is_dome": 1 if roof in ["Dome", "Retractable"] else 0,
             }])
-            ml_margin = float(self.model_spread.predict(X_pred)[0]) + (splits_margin * 0.25) + h_rest["pts_adj"] - a_rest["pts_adj"] + mot_diff - h_inj_pts + a_inj_pts + custom_qb_adj_home - custom_qb_adj_away
-            ml_total = float(self.model_total.predict(X_pred)[0]) + weather_total_adj + (pass_clock_adj * 0.5) - (h_inj_pts + a_inj_pts) * 0.25 + custom_qb_adj_home + custom_qb_adj_away
+            ml_margin = (
+                float(self.model_spread.predict(X_pred)[0])
+                + (splits_margin * 0.25)
+                + h_rest["pts_adj"]
+                - a_rest["pts_adj"]
+                + mot_diff
+                - h_inj_pts
+                + a_inj_pts
+                + custom_qb_adj_home
+                - custom_qb_adj_away
+            )
+            ml_total = (
+                float(self.model_total.predict(X_pred)[0])
+                + weather_total_adj
+                + (pass_clock_adj * 0.5)
+                - (h_inj_pts + a_inj_pts) * 0.25
+                + custom_qb_adj_home
+                + custom_qb_adj_away
+            )
         else:
             ml_margin = struct_margin
             ml_total = struct_total
@@ -781,6 +798,7 @@ class BlitzEngine:
         m_sd = float(sim.get("_sim_margins_std", 13.4))
         t_mu = float(sim.get("_sim_totals_mean", sim["proj_total"]))
         t_sd = float(sim.get("_sim_totals_std", 13.8))
+        is_dome = sim.get("weather", {}).get("roof") in ["Dome", "Retractable"]
 
         def p_home_sp(line_val: float) -> float:
             return round((1.0 - _normal_cdf((-line_val - m_mu) / m_sd)) * 100.0, 2)
@@ -811,96 +829,119 @@ class BlitzEngine:
         ml_a_odds = sim.get("ml_away_odds")
         ml_imp_h = min(88.0, max(12.0, 50.0 - sp_h * 3.1))
 
-        # 1) MONEYLINE: exigir probabilidad mínima de 52% para evitar sorpresas de visitantes en juegos cerrados
+        # 1) MONEYLINE: cuota >= 1.50 y probabilidad >= 52% para evitar sorpresas arriesgadas
         ml_cands = []
-        if ml_h_odds and float(ml_h_odds) >= 1.47 and sim["prob_home_win"] >= 52.0:
+        if ml_h_odds and float(ml_h_odds) >= 1.50 and sim["prob_home_win"] >= 52.0:
             ml_cands.append({
                 "market": "ML", "side": home, "label": f"{home} gana (ML)",
                 "prob": sim["prob_home_win"], "odds": float(ml_h_odds),
                 "edge": calc_ev(sim["prob_home_win"], float(ml_h_odds), ml_imp_h),
             })
-        if ml_a_odds and float(ml_a_odds) >= 1.47 and sim["prob_away_win"] >= 52.0:
+        if ml_a_odds and float(ml_a_odds) >= 1.50 and sim["prob_away_win"] >= 52.0:
             ml_cands.append({
                 "market": "ML", "side": away, "label": f"{away} gana (ML)",
                 "prob": sim["prob_away_win"], "odds": float(ml_a_odds),
                 "edge": calc_ev(sim["prob_away_win"], float(ml_a_odds), 100.0 - ml_imp_h),
             })
 
-        # 2) SPREADS (incluyendo Spreads Alt con colchón de puntos)
+        # 2) SPREADS: evaluar AMBOS LADOS (favorito y underdog) con colchón de hasta +3.0 pts
         sp_cands = []
         base_h_hook = _to_hook_half(sp_h, push_up=True)
         base_a_hook = _to_hook_half(sp_a, push_up=True)
-        if p_home_sp(base_h_hook) >= p_away_sp(base_a_hook):
-            for delta in [0.0, 1.0, 2.0, 3.0]:
-                lh = round(base_h_hook + delta, 1)
-                is_base = delta == 0.0 and abs(lh - sp_h) < 1e-6
-                oh = sp_h_odds if is_base else alt_odds(sp_h_odds, abs(lh - sp_h))
-                ph = p_home_sp(lh)
-                if oh >= 1.47:
-                    sp_cands.append({
-                        "market": "SPREAD", "side": home, "line": lh,
-                        "label": f"{home} {lh:+g} (Spread{'' if is_base else ' Alt'})",
-                        "prob": ph, "odds": oh, "edge": calc_ev(ph, oh),
-                    })
-        else:
-            for delta in [0.0, 1.0, 2.0, 3.0]:
-                la = round(base_a_hook + delta, 1)
-                is_base = delta == 0.0 and abs(la - sp_a) < 1e-6
-                oa = sp_a_odds if is_base else alt_odds(sp_a_odds, abs(la - sp_a))
-                pa = p_away_sp(la)
-                if oa >= 1.47:
-                    sp_cands.append({
-                        "market": "SPREAD", "side": away, "line": la,
-                        "label": f"{away} {la:+g} (Spread{'' if is_base else ' Alt'})",
-                        "prob": pa, "odds": oa, "edge": calc_ev(pa, oa),
-                    })
 
-        # 3) TOTALES: solo entrar si tienen alta convicción (en líneas <= 42.5 exigir >= 61.5%)
+        for delta in [0.0, 1.0, 2.0, 3.0]:
+            # Lado LOCAL (ej. DET -7 -> -4.5 o NYG +7 -> +9.5)
+            lh = round(base_h_hook + delta, 1)
+            is_base_h = delta == 0.0 and abs(lh - sp_h) < 1e-6
+            oh = sp_h_odds if is_base_h else alt_odds(sp_h_odds, abs(lh - sp_h))
+            ph = p_home_sp(lh)
+            if oh >= 1.50:
+                sp_cands.append({
+                    "market": "SPREAD", "side": home, "line": lh,
+                    "label": f"{home} {lh:+g} (Spread{'' if is_base_h else ' Alt'})",
+                    "prob": ph, "odds": oh, "edge": calc_ev(ph, oh),
+                })
+
+            # Lado VISITA (ej. BUF -13.5 -> -10.5 o MIA +13.5 -> +16.5)
+            la = round(base_a_hook + delta, 1)
+            is_base_a = delta == 0.0 and abs(la - sp_a) < 1e-6
+            oa = sp_a_odds if is_base_a else alt_odds(sp_a_odds, abs(la - sp_a))
+            pa = p_away_sp(la)
+            if oa >= 1.50:
+                sp_cands.append({
+                    "market": "SPREAD", "side": away, "line": la,
+                    "label": f"{away} {la:+g} (Spread{'' if is_base_a else ' Alt'})",
+                    "prob": pa, "odds": oa, "edge": calc_ev(pa, oa),
+                })
+
+        # 3) TOTALES: evaluar Over y Under (incluyendo Alt) con filtro equilibrado
         tot_cands = []
         base_ov = _to_hook_half(tot_line, push_up=False)
         base_un = _to_hook_half(tot_line, push_up=True)
-        min_tot_prob = 61.5 if tot_line <= 42.5 else 59.5
+        min_tot_prob = 60.0 if tot_line <= 42.5 else 58.0
 
-        if p_over_tot(base_ov) >= p_under_tot(base_un):
-            for delta in [0.0, 2.0]:
-                l_ov = round(base_ov - delta, 1)
-                is_base = delta == 0.0 and abs(l_ov - tot_line) < 1e-6
-                o_ov = ov_odds if is_base else alt_odds(ov_odds, abs(tot_line - l_ov))
-                pov = p_over_tot(l_ov)
-                if o_ov >= 1.47 and pov >= min_tot_prob:
-                    tot_cands.append({
-                        "market": "TOTAL", "side": "OVER", "line": l_ov,
-                        "label": f"Over {l_ov} Pts{'' if is_base else ' Alt'}",
-                        "prob": pov, "odds": o_ov, "edge": calc_ev(pov, o_ov),
-                    })
-        else:
-            for delta in [0.0, 2.0]:
-                l_un = round(base_un + delta, 1)
-                is_base = delta == 0.0 and abs(l_un - tot_line) < 1e-6
-                o_un = un_odds if is_base else alt_odds(un_odds, abs(l_un - tot_line))
-                pun = p_under_tot(l_un)
-                if o_un >= 1.47 and pun >= min_tot_prob:
-                    tot_cands.append({
-                        "market": "TOTAL", "side": "UNDER", "line": l_un,
-                        "label": f"Under {l_un} Pts{'' if is_base else ' Alt'}",
-                        "prob": pun, "odds": o_un, "edge": calc_ev(pun, o_un),
-                    })
+        for delta in [0.0, 2.0]:
+            l_ov = round(base_ov - delta, 1)
+            is_base_ov = delta == 0.0 and abs(l_ov - tot_line) < 1e-6
+            o_ov = ov_odds if is_base_ov else alt_odds(ov_odds, abs(tot_line - l_ov))
+            pov = p_over_tot(l_ov)
+            if o_ov >= 1.50 and pov >= min_tot_prob:
+                tot_cands.append({
+                    "market": "TOTAL", "side": "OVER", "line": l_ov,
+                    "label": f"Over {l_ov} Pts{'' if is_base_ov else ' Alt'}",
+                    "prob": pov, "odds": o_ov, "edge": calc_ev(pov, o_ov),
+                })
 
-        # Priorizar Spreads Alt (+colchón) y penalizar Totales en juegos cerrados/fríos
-        def base_score(c: dict) -> float:
-            total_pen = 5.0 if c["market"] == "TOTAL" else 0.0
-            spread_bonus = 2.5 if (c["market"] == "SPREAD" and "Alt" in c.get("label", "")) else 0.0
-            return (c["prob"] * 0.55) + (max(c["edge"], 0.0) * 2.0) + spread_bonus - total_pen
+            l_un = round(base_un + delta, 1)
+            is_base_un = delta == 0.0 and abs(l_un - tot_line) < 1e-6
+            o_un = un_odds if is_base_un else alt_odds(un_odds, abs(l_un - tot_line))
+            pun = p_under_tot(l_un)
+            if o_un >= 1.50 and pun >= min_tot_prob:
+                tot_cands.append({
+                    "market": "TOTAL", "side": "UNDER", "line": l_un,
+                    "label": f"Under {l_un} Pts{'' if is_base_un else ' Alt'}",
+                    "prob": pun, "odds": o_un, "edge": calc_ev(pun, o_un),
+                })
+
+        # ---- EVALUACIÓN EQUILIBRADA (NFL: Prob >= 58%, EV 2.5%–18%, cuota >= 1.50) ----
+        def balanced_score(c: dict) -> float:
+            # Penalización de -2.0 solo en Totales al aire libre (0.0 en domo/techo retráctil)
+            total_pen = (0.0 if is_dome else 2.0) if c["market"] == "TOTAL" else 0.0
+            # Bono moderado de +1.5 a Spread Alt para desempatar con colchón sin sesgar
+            spread_bonus = 1.5 if (c["market"] == "SPREAD" and "Alt" in c.get("label", "")) else 0.0
+            return (c["prob"] * 0.65) + (c["edge"] * 1.8) + spread_bonus - total_pen
 
         all_cands = ml_cands + sp_cands + tot_cands
-        if not all_cands:
-            return max(sp_cands or [{
-                "market": "SPREAD", "side": home, "line": base_h_hook,
-                "label": f"{home} {base_h_hook:+g} (Spread)",
-                "prob": p_home_sp(base_h_hook), "odds": sp_h_odds, "edge": calc_ev(p_home_sp(base_h_hook), sp_h_odds),
-            }], key=base_score)
 
-        return max(all_cands, key=base_score)
+        # 1) Nivel Ideal: Prob >= 58.0%, EV entre +2.5% y +18.0% (evita EV irreales), cuota >= 1.50
+        ideal_cands = [
+            c for c in all_cands
+            if c["prob"] >= 58.0
+            and 2.5 <= c["edge"] <= 18.0
+            and float(c.get("odds", 0.0)) >= 1.50
+        ]
+        if ideal_cands:
+            return max(ideal_cands, key=balanced_score)
+
+        # 2) Respaldo de seguridad si ningún mercado llega a +2.5% EV exacto
+        safe_fallback = [
+            c for c in all_cands
+            if c["prob"] >= 55.0
+            and float(c.get("odds", 0.0)) >= 1.50
+        ]
+        if safe_fallback:
+            return max(safe_fallback, key=balanced_score)
+
+        # 3) Último recurso (mayor probabilidad con cuota jugable)
+        if all_cands:
+            return max(all_cands, key=lambda c: c["prob"])
+
+        return {
+            "market": "SPREAD", "side": home, "line": base_h_hook,
+            "label": f"{home} {base_h_hook:+g} (Spread)",
+            "prob": p_home_sp(base_h_hook), "odds": sp_h_odds,
+            "edge": calc_ev(p_home_sp(base_h_hook), sp_h_odds),
+        }
 
     def _eval_pick_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
         if status != "post":
