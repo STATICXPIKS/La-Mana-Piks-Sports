@@ -704,83 +704,105 @@ class FrostEngine:
         ml_imp_h = 57.5 if pl_h < 0 else 42.5
         pl_imp_h = 41.0 if pl_h < 0 else 68.5
 
-        cands = [
-            {"market": "ML", "side": home, "label": f"{home} gana (ML)", "prob": sim["prob_home_win"],
-             "odds": sim.get("ml_home_odds"), "edge": calc_ev(sim["prob_home_win"], sim.get("ml_home_odds"), ml_imp_h)},
-            {"market": "ML", "side": away, "label": f"{away} gana (ML)", "prob": sim["prob_away_win"],
-             "odds": sim.get("ml_away_odds"), "edge": calc_ev(sim["prob_away_win"], sim.get("ml_away_odds"), 100.0 - ml_imp_h)},
-            {"market": "PL", "side": home, "label": f"{home} {pl_h:+g} (Puck Line)", "prob": sim["prob_home_pl"],
-             "odds": sim.get("spread_home_odds"), "edge": calc_ev(sim["prob_home_pl"], sim.get("spread_home_odds"), pl_imp_h)},
-            {"market": "PL", "side": away, "label": f"{away} {pl_a:+g} (Puck Line)", "prob": sim["prob_away_pl"],
-             "odds": sim.get("spread_away_odds"), "edge": calc_ev(sim["prob_away_pl"], sim.get("spread_away_odds"), 100.0 - pl_imp_h)},
-        ]
+        cands = []
+        # 1) MONEYLINE (solo si cuota >= 1.50 y prob >= 45%)
+        ml_h_odds = sim.get("ml_home_odds")
+        ml_a_odds = sim.get("ml_away_odds")
+        if ml_h_odds and float(ml_h_odds) >= 1.50 and sim["prob_home_win"] >= 45.0:
+            cands.append({
+                "market": "ML", "side": home, "label": f"{home} gana (ML)",
+                "prob": sim["prob_home_win"], "odds": float(ml_h_odds),
+                "edge": calc_ev(sim["prob_home_win"], float(ml_h_odds), ml_imp_h),
+            })
+        if ml_a_odds and float(ml_a_odds) >= 1.50 and sim["prob_away_win"] >= 45.0:
+            cands.append({
+                "market": "ML", "side": away, "label": f"{away} gana (ML)",
+                "prob": sim["prob_away_win"], "odds": float(ml_a_odds),
+                "edge": calc_ev(sim["prob_away_win"], float(ml_a_odds), 100.0 - ml_imp_h),
+            })
 
+        # 2) PUCK LINE (Home y Away)
+        pl_h_odds = sim.get("spread_home_odds") or 1.91
+        pl_a_odds = sim.get("spread_away_odds") or 1.91
+        if float(pl_h_odds) >= 1.50:
+            cands.append({
+                "market": "PL", "side": home, "label": f"{home} {pl_h:+g} (Puck Line)",
+                "prob": sim["prob_home_pl"], "odds": float(pl_h_odds),
+                "edge": calc_ev(sim["prob_home_pl"], float(pl_h_odds), pl_imp_h),
+            })
+        if float(pl_a_odds) >= 1.50:
+            cands.append({
+                "market": "PL", "side": away, "label": f"{away} {pl_a:+g} (Puck Line)",
+                "prob": sim["prob_away_pl"], "odds": float(pl_a_odds),
+                "edge": calc_ev(sim["prob_away_pl"], float(pl_a_odds), 100.0 - pl_imp_h),
+            })
+
+        # 3) TOTALES (Over / Under y Alt 5.5 / 6.5)
+        ov_odds = sim.get("over_odds") or 1.91
+        un_odds = sim.get("under_odds") or 1.91
         ov_line = _to_hook_half(mkt_tot, push_up=False)
         un_line = _to_hook_half(mkt_tot, push_up=True)
-        cands.extend([
-            {"market": "TOTAL", "side": "OVER", "line": ov_line, "label": f"Over {ov_line} Goles", "prob": sim["prob_over"],
-             "odds": sim.get("over_odds"), "edge": calc_ev(sim["prob_over"], sim.get("over_odds"), 52.38)},
-            {"market": "TOTAL", "side": "UNDER", "line": un_line, "label": f"Under {un_line} Goles", "prob": sim["prob_under"],
-             "odds": sim.get("under_odds"), "edge": calc_ev(sim["prob_under"], sim.get("under_odds"), 52.38)},
-        ])
-
-        if mkt_tot >= 6.0 and sim.get("prob_over_55", 0) >= 58.0:
-            base_ov = sim.get("over_odds") or 1.91
-            alt_ov_odds = round(max(1.47, min(1.75, base_ov - 0.25)), 2)
+        if float(ov_odds) >= 1.50:
             cands.append({
-                "market": "TOTAL",
-                "side": "OVER",
-                "line": 5.5,
-                "label": "Over 5.5 Goles (Alt)",
-                "prob": sim["prob_over_55"],
-                "odds": alt_ov_odds,
-                "edge": calc_ev(sim["prob_over_55"], alt_ov_odds, 59.5),
+                "market": "TOTAL", "side": "OVER", "line": ov_line,
+                "label": f"Over {ov_line} Goles", "prob": sim["prob_over"],
+                "odds": float(ov_odds), "edge": calc_ev(sim["prob_over"], float(ov_odds), 52.38),
             })
-        if mkt_tot <= 6.0 and sim.get("prob_under_65", 0) >= 58.0:
-            base_un = sim.get("under_odds") or 1.91
-            alt_un_odds = round(max(1.47, min(1.75, base_un - 0.25)), 2)
+        if float(un_odds) >= 1.50:
             cands.append({
-                "market": "TOTAL",
-                "side": "UNDER",
-                "line": 6.5,
-                "label": "Under 6.5 Goles (Alt)",
-                "prob": sim["prob_under_65"],
-                "odds": alt_un_odds,
-                "edge": calc_ev(sim["prob_under_65"], alt_un_odds, 59.5),
+                "market": "TOTAL", "side": "UNDER", "line": un_line,
+                "label": f"Under {un_line} Goles", "prob": sim["prob_under"],
+                "odds": float(un_odds), "edge": calc_ev(sim["prob_under"], float(un_odds), 52.38),
             })
 
-        def base_score(c: dict) -> float:
-            return (c["prob"] * 0.65) + (max(c["edge"], 0.0) * 1.4)
+        if mkt_tot >= 6.0 and sim.get("prob_over_55", 0) >= 57.5:
+            alt_ov_odds = round(max(1.50, min(1.75, float(ov_odds) - 0.25)), 2)
+            cands.append({
+                "market": "TOTAL", "side": "OVER", "line": 5.5,
+                "label": "Over 5.5 Goles (Alt)", "prob": sim["prob_over_55"],
+                "odds": alt_ov_odds, "edge": calc_ev(sim["prob_over_55"], alt_ov_odds, 59.5),
+            })
+        if mkt_tot <= 6.0 and sim.get("prob_under_65", 0) >= 57.5:
+            alt_un_odds = round(max(1.50, min(1.75, float(un_odds) - 0.25)), 2)
+            cands.append({
+                "market": "TOTAL", "side": "UNDER", "line": 6.5,
+                "label": "Under 6.5 Goles (Alt)", "prob": sim["prob_under_65"],
+                "odds": alt_un_odds, "edge": calc_ev(sim["prob_under_65"], alt_un_odds, 59.5),
+            })
 
-        main_cands = [c for c in cands if "Alt" not in c.get("label", "")]
-        alt_cands = [c for c in cands if "Alt" in c.get("label", "")]
+        # ---- EVALUACIÓN EQUILIBRADA (NHL: Prob >= 57.5%, EV 2.0%–18%, cuota >= 1.50) ----
+        def balanced_score(c: dict) -> float:
+            alt_bonus = 1.5 if "Alt" in c.get("label", "") else 0.0
+            return (c["prob"] * 0.65) + (c["edge"] * 1.8) + alt_bonus
 
-        main_viable = [c for c in main_cands if c["prob"] >= 58.0 and (not c["odds"] or c["odds"] >= 1.47)]
-        best_main = max(main_viable, key=base_score) if main_viable else (
-            max([c for c in main_cands if not c["odds"] or c["odds"] >= 1.47] or main_cands, key=base_score)
-            if main_cands else None
-        )
-
-        qualified_alts = [
-            c for c in alt_cands
-            if c["prob"] >= 58.0
-            and c.get("odds")
-            and float(c["odds"]) >= 1.50
-            and (
-                best_main is None
-                or c["edge"] > best_main["edge"]
-                or c["prob"] >= (best_main["prob"] + 3.0)
-            )
+        # 1) Nivel Ideal: Prob >= 57.5%, EV entre +2.0% y +18.0%, cuota >= 1.50
+        ideal_cands = [
+            c for c in cands
+            if c["prob"] >= 57.5
+            and 2.0 <= c["edge"] <= 18.0
+            and float(c.get("odds", 0.0)) >= 1.50
         ]
+        if ideal_cands:
+            return max(ideal_cands, key=balanced_score)
 
-        if qualified_alts:
-            best_alt = max(qualified_alts, key=base_score)
-            if best_main is None or base_score(best_alt) >= base_score(best_main):
-                return best_alt
+        # 2) Respaldo de seguridad si ningún mercado llega a +2.0% EV exacto
+        safe_fallback = [
+            c for c in cands
+            if c["prob"] >= 55.0
+            and float(c.get("odds", 0.0)) >= 1.50
+        ]
+        if safe_fallback:
+            return max(safe_fallback, key=balanced_score)
 
-        if best_main:
-            return best_main
-        return max(cands, key=base_score)
+        # 3) Último recurso (mayor probabilidad con cuota jugable)
+        if cands:
+            return max(cands, key=lambda c: c["prob"])
+
+        return {
+            "market": "PL", "side": home, "label": f"{home} {pl_h:+g} (Puck Line)",
+            "prob": sim["prob_home_pl"], "odds": float(pl_h_odds),
+            "edge": calc_ev(sim["prob_home_pl"], float(pl_h_odds), pl_imp_h),
+        }
 
     def _eval_outcome(self, pick: dict, status: str, h_score: int, a_score: int, sim: dict, h_abbr: str):
         if status != "post":
