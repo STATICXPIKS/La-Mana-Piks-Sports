@@ -35,7 +35,7 @@ def _build_lock_meta(prop: dict, now_utc: datetime, tz_mx: timezone) -> dict:
     should_lock = (status != "pre") or (hours_to_start <= 4.0)
 
     if should_lock:
-        raw_sig = f"{prop['game_id']}|{prop['player_id']}|{prop['market']}|{prop['line']}|{prop['prob']}|{prop['odds']}"
+        raw_sig = f"{prop['game_id']}|{prop['player_id']}|{prop['market']}|{prop['side']}|{prop['line']}|{prop['prob']}|{prop['odds']}"
         lock_hash = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:6].upper()
         locked_at = now_utc.astimezone(tz_mx).strftime("%d %b · %I:%M %p CDMX").upper()
         return {"is_locked": True, "locked_at": locked_at, "lock_hash": lock_hash}
@@ -203,9 +203,8 @@ class DunkPropsEngine:
             self._gamelog_cache[player_id] = out
         return out
 
-    def _estimate_market_over_odds(self, base_mu: float, sigma: float, line: float) -> float:
-        mkt_prob = _normal_over_prob(base_mu, sigma, line)
-        imp = min(0.90, max(0.20, mkt_prob))
+    def _estimate_prob_odds(self, prob: float) -> float:
+        imp = min(0.90, max(0.20, prob))
         return round(max(1.25, (1.0 / imp) * 0.94), 2)
 
     def _eval_game_props(self, game: dict, now_utc: datetime, tz_mx: timezone, props_odds_map: dict = None) -> list:
@@ -239,13 +238,13 @@ class DunkPropsEngine:
 
                 p_norm = _norm_player_name(pl["player"])
                 markets_cfg = [
-                    ("PTS", l10["pts_season"], l10["pts_l10"], l10["pts_list"], l10["pts_std"], "Over {line} Puntos (PTS)", True),
-                    ("REB", l10["reb_season"], l10["reb_l10"], l10["reb_list"], l10["reb_std"], "Over {line} Rebotes (REB)", False),
-                    ("AST", l10["ast_season"], l10["ast_l10"], l10["ast_list"], l10["ast_std"], "Over {line} Asistencias (AST)", False),
-                    ("PRA", l10["pra_season"], l10["pra_l10"], l10["pra_list"], l10["pra_std"], "Over {line} P+A+R (PRA)", True),
+                    ("PTS", l10["pts_season"], l10["pts_l10"], l10["pts_list"], l10["pts_std"], "{side} {line} Puntos (PTS){tag}", True, [0.0, 2.0, 4.0]),
+                    ("REB", l10["reb_season"], l10["reb_l10"], l10["reb_list"], l10["reb_std"], "{side} {line} Rebotes (REB){tag}", False, [0.0, 1.0, 2.0]),
+                    ("AST", l10["ast_season"], l10["ast_l10"], l10["ast_list"], l10["ast_std"], "{side} {line} Asistencias (AST){tag}", False, [0.0, 1.0, 2.0]),
+                    ("PRA", l10["pra_season"], l10["pra_l10"], l10["pra_list"], l10["pra_std"], "{side} {line} P+A+R (PRA){tag}", True, [0.0, 2.0, 4.0, 5.0]),
                 ]
 
-                for market, season_avg, l10_avg, l10_vals, sigma, label_tpl, use_def in markets_cfg:
+                for market, season_avg, l10_avg, l10_vals, sigma, label_tpl, use_def, alt_drops in markets_cfg:
                     base_mu = (0.60 * season_avg) + (0.40 * l10_avg)
                     if base_mu < (4.0 if market == "PTS" else (1.5 if market in ("REB", "AST") else 7.0)):
                         continue
@@ -256,30 +255,63 @@ class DunkPropsEngine:
 
                     real_prop = game_odds_bucket.get(p_norm, {}).get(market)
                     if real_prop:
-                        final_line = float(real_prop["line"])
-                        est_odds = float(real_prop["over_odds"])
-                        odds_source = real_prop.get("source", "Parlay API")
+                        main_line = float(real_prop["line"])
+                        main_over_odds = float(real_prop.get("over_odds") or 1.91)
+                        main_under_odds = float(real_prop.get("under_odds") or 1.91)
+                        base_source = real_prop.get("source", "Parlay API")
                     else:
-                        final_line = _to_half_line(base_mu * 0.96)
-                        est_odds = self._estimate_market_over_odds(base_mu, sigma, final_line)
-                        odds_source = "Normal (Estimado)"
+                        # Línea principal neutral alrededor del promedio del jugador
+                        main_line = _to_half_line(base_mu)
+                        p_ov_base = _normal_over_prob(base_mu, sigma, main_line)
+                        main_over_odds = self._estimate_prob_odds(p_ov_base)
+                        main_under_odds = self._estimate_prob_odds(1.0 - p_ov_base)
+                        base_source = "Normal (Estimado)"
 
-                    prob_val = _normal_over_prob(adj_mu, sigma, final_line)
-                    prop_obj = {
-                        "game_id": str(game["game_id"]), "date_str": date_str, "matchup": f"{a_abbr} @ {h_abbr}",
-                        "kickoff": game["kickoff"], "player_id": pl["player_id"], "player": pl["player"],
-                        "headshot": pl["headshot"], "team": team_abbr, "team_name": team_name, "team_logo": team_logo,
-                        "opp": opp_abbr, "pos": pl["pos"], "market": market, "line": final_line,
-                        "label": label_tpl.format(line=final_line), "proj": round(adj_mu, 2),
-                        "season_avg": round(season_avg, 2), "l10_avg": round(l10_avg, 2),
-                        "l10_hit_rate": round((sum(1 for v in l10_vals if v > final_line) / max(len(l10_vals), 1)) * 100.0, 1),
-                        "prob": round(prob_val * 100.0, 2), "fair_odds": round(1.0 / max(prob_val, 0.01), 2),
-                        "odds": est_odds, "odds_source": odds_source, "motivation_tag": mot["tag"],
-                        "ev_pct": round(((prob_val * est_odds) - 1.0) * 100.0, 2),
-                        "status": game["status"], "audit_status": "PENDING",
-                    }
-                    prop_obj.update(_build_lock_meta(prop_obj, now_utc, tz_mx))
-                    out_props.append(prop_obj)
+                    # 1) Evaluar OVER y UNDER de la línea principal
+                    p_ov_main = _normal_over_prob(adj_mu, sigma, main_line)
+                    eval_options = [
+                        ("OVER", "Over", main_line, p_ov_main, main_over_odds, "", base_source),
+                        ("UNDER", "Under", main_line, 1.0 - p_ov_main, main_under_odds, "", base_source),
+                    ]
+
+                    # 2) Evaluar líneas alternativas bajadas (ej. 45.5 PRA -> 40.5 PRA Alt) para OVER
+                    for drop in alt_drops:
+                        if drop <= 0.0:
+                            continue
+                        alt_line = round(main_line - drop, 1)
+                        if alt_line < 1.5:
+                            continue
+                        p_ov_alt_base = _normal_over_prob(base_mu, sigma, alt_line)
+                        alt_odds = self._estimate_prob_odds(p_ov_alt_base)
+                        if alt_odds < 1.43:
+                            continue
+                        p_ov_alt = _normal_over_prob(adj_mu, sigma, alt_line)
+                        eval_options.append(("OVER", "Over", alt_line, p_ov_alt, alt_odds, " (Alt)", "Normal (Alt Estimado)"))
+
+                    for side_code, side_label, final_line, prob_val, est_odds, tag_str, odds_source in eval_options:
+                        if not est_odds or est_odds < 1.25:
+                            continue
+                        if side_code == "OVER":
+                            hit_rate = round((sum(1 for v in l10_vals if v > final_line) / max(len(l10_vals), 1)) * 100.0, 1)
+                        else:
+                            hit_rate = round((sum(1 for v in l10_vals if v < final_line) / max(len(l10_vals), 1)) * 100.0, 1)
+
+                        prop_obj = {
+                            "game_id": str(game["game_id"]), "date_str": date_str, "matchup": f"{a_abbr} @ {h_abbr}",
+                            "kickoff": game["kickoff"], "player_id": pl["player_id"], "player": pl["player"],
+                            "headshot": pl["headshot"], "team": team_abbr, "team_name": team_name, "team_logo": team_logo,
+                            "opp": opp_abbr, "pos": pl["pos"], "market": market, "side": side_code, "line": final_line,
+                            "label": label_tpl.format(side=side_label, line=final_line, tag=tag_str),
+                            "proj": round(adj_mu, 2),
+                            "season_avg": round(season_avg, 2), "l10_avg": round(l10_avg, 2),
+                            "l10_hit_rate": hit_rate,
+                            "prob": round(prob_val * 100.0, 2), "fair_odds": round(1.0 / max(prob_val, 0.01), 2),
+                            "odds": est_odds, "odds_source": odds_source, "motivation_tag": mot["tag"],
+                            "ev_pct": round(((prob_val * est_odds) - 1.0) * 100.0, 2),
+                            "status": game["status"], "audit_status": "PENDING",
+                        }
+                        prop_obj.update(_build_lock_meta(prop_obj, now_utc, tz_mx))
+                        out_props.append(prop_obj)
 
         return out_props
 
@@ -322,7 +354,17 @@ class DunkPropsEngine:
                 if not pool:
                     pool = [p for p in g_props if p["team"] == team_code]
                 pool.sort(key=lambda x: (x["prob"] * 0.65 + max(x.get("ev_pct", 0), 0) * 1.8), reverse=True)
-                return pool[:3]
+                # Evitar repetir el mismo jugador + mercado (ej. Over 45.5 y Over 40.5 Alt del mismo jugador)
+                selected, seen_mk = [], set()
+                for p in pool:
+                    mk = (p["player_id"], p["market"])
+                    if mk in seen_mk:
+                        continue
+                    seen_mk.add(mk)
+                    selected.append(p)
+                    if len(selected) == 3:
+                        break
+                return selected
 
             by_game[gid] = {"home_team": h_abbr, "away_team": a_abbr, "date_str": d_str,
                             "home_props": pick_team_top3(h_abbr), "away_props": pick_team_top3(a_abbr)}
@@ -350,7 +392,7 @@ class DunkPropsEngine:
         self.top3_by_date = top3_by_date
         self.daily_top3 = top3_by_date.get(today_str, [])
         self._recompute_record()
-        print(f"[NBA PROPS] Completado (con bajas y playoffs): {len(self.all_candidates)} candidatos en {len(self.by_game)} juegos.")
+        print(f"[NBA PROPS] Completado (Over/Under + Alt): {len(self.all_candidates)} candidatos en {len(self.by_game)} juegos.")
 
     def _recompute_record(self):
         saved = self.vault.get_all_periods("nba_props") or {}
