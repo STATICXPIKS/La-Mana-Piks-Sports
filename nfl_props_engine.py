@@ -47,7 +47,7 @@ def _build_lock_meta(prop: dict, now_utc: datetime, tz_mx: timezone) -> dict:
     should_lock = (status != "pre") or (hours_to_start <= 4.0)
 
     if should_lock:
-        raw_sig = f"{prop['game_id']}|{prop['player_id']}|{prop['market']}|{prop['line']}|{prop['prob']}|{prop['odds']}"
+        raw_sig = f"{prop['game_id']}|{prop['player_id']}|{prop['market']}|{prop['side']}|{prop['line']}|{prop['prob']}|{prop['odds']}"
         lock_hash = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:6].upper()
         locked_at = now_utc.astimezone(tz_mx).strftime("%d %b · %I:%M %p CDMX").upper()
         return {"is_locked": True, "locked_at": locked_at, "lock_hash": lock_hash}
@@ -78,10 +78,12 @@ class BlitzPropsEngine:
         self._gamelog_cache = {}
 
     def _fetch_team_top_players(self, abbr: str) -> list:
-        """Obtiene los jugadores clave ofensivos disponibles (excluye OUT/DOUBTFUL/IR/SUSPENDED)."""
+        """Obtiene los titulares ofensivos reales y disponibles (excluye lesionados y suplentes sin impacto)."""
         if abbr not in self._roster_cache:
             slug = ESPN_NFL_SLUGS.get(abbr, abbr.lower())
             team_imp = self.nfl.player_impact_map.get(abbr, {})
+            starter_qb_name = str(self.nfl.team_stats.get(abbr, {}).get("qb_name", "")).strip().lower()
+            starter_qb_last = starter_qb_name.split()[-1] if starter_qb_name else ""
             players = []
             try:
                 url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams/{slug}/roster"
@@ -108,27 +110,61 @@ class BlitzPropsEngine:
                         headshot = hs_obj.get("href", "") if isinstance(hs_obj, dict) else ""
                         if not headshot:
                             headshot = f"https://a.espncdn.com/i/headshots/nfl/players/full/{pid}.png"
-                        impact = float(team_imp.get(name.strip().lower(), 0.25 if pos != "QB" else 1.0))
+
+                        name_low = name.strip().lower()
+                        last_name = name_low.split()[-1] if name_low else ""
+
+                        # Buscar impacto real (por nombre completo o apellido)
+                        impact = team_imp.get(name_low)
+                        if impact is None and last_name:
+                            matches = [v for k, v in team_imp.items() if k.endswith(last_name)]
+                            if matches:
+                                impact = max(matches)
+
+                        # Si no está en player_impact_map de nflverse, asignar impacto bajo para no superar a titulares
+                        if impact is None:
+                            impact = 0.0
+
+                        is_real_qb_starter = False
+                        if pos == "QB" and starter_qb_last:
+                            if starter_qb_name == name_low or (last_name and last_name == starter_qb_last):
+                                is_real_qb_starter = True
+                                impact = max(impact, 10.0)  # Garantiza que el QB titular real quede #1
+
                         players.append({
                             "player_id": pid,
                             "player": name,
                             "pos": pos,
                             "headshot": headshot,
-                            "impact": impact,
+                            "impact": float(impact),
+                            "is_qb_starter": is_real_qb_starter,
                         })
             except Exception as e:
                 print(f"[NFL PROPS WARN] Roster {abbr}: {e}")
             self._roster_cache[abbr] = players
 
-        # Filtrar bajas EN CADA sincronización (por si un jugador se lesiona el mismo día)
+        # Filtrar bajas EN CADA sincronización (OUT / DOUBTFUL / IR / SUSPENDED)
         available = [
             p for p in self._roster_cache.get(abbr, [])
             if not is_player_unavailable(p["player"], abbr, self.nfl.injuries)
         ]
 
         picked = []
-        for pos, limit in [("QB", 1), ("RB", 2), ("WR", 2), ("TE", 1)]:
-            grp = sorted([p for p in available if p["pos"] == pos], key=lambda x: x["impact"], reverse=True)
+        # Para QB: priorizar titular real con impacto > 0
+        qbs = sorted(
+            [p for p in available if p["pos"] == "QB" and (p["is_qb_starter"] or p["impact"] > 0)],
+            key=lambda x: (x["is_qb_starter"], x["impact"]),
+            reverse=True,
+        )
+        picked.extend(qbs[:1])
+
+        # Para RB, WR, TE: solo jugadores con impacto real registrado (evita suplentes de banca)
+        for pos, limit in [("RB", 2), ("WR", 2), ("TE", 1)]:
+            grp = sorted(
+                [p for p in available if p["pos"] == pos and p["impact"] > 0],
+                key=lambda x: x["impact"],
+                reverse=True,
+            )
             picked.extend(grp[:limit])
         return picked
 
@@ -181,8 +217,9 @@ class BlitzPropsEngine:
         except Exception:
             pass
 
-        def _pack(vals, default_mu, default_sd):
+        def _pack(vals, default_sd):
             recent = vals[:8] if vals else []
+            # NO inventar promedios fijos (evita el bug de 225.0 -> 211.5 Yds Pase)
             if len(recent) >= 2:
                 return {
                     "season": float(np.mean(vals)),
@@ -190,27 +227,21 @@ class BlitzPropsEngine:
                     "std": float(np.std(recent)) if len(recent) >= 3 else max(default_sd, float(np.mean(recent)) * 0.30),
                     "vals": recent,
                 }
-            return {"season": default_mu, "l8": default_mu, "std": default_sd, "vals": [default_mu] * 4}
+            return None
 
         out = {
-            "pass_yds": _pack(pass_yds, 225.0 if pos == "QB" else 0.0, 48.0),
-            "rush_yds": _pack(rush_yds, 58.0 if pos == "RB" else (18.0 if pos == "QB" else 0.0), 22.0),
-            "rush_att": _pack(rush_att, 13.5 if pos == "RB" else (4.2 if pos == "QB" else 0.0), 4.0),
-            "rec_yds": _pack(rec_yds, 52.0 if pos == "WR" else (34.0 if pos == "TE" else 18.0), 22.0),
-            "rec": _pack(rec, 4.3 if pos == "WR" else (3.1 if pos == "TE" else 2.0), 1.6),
-            "td": _pack(tds, 0.55 if pos == "RB" else (0.42 if pos in ("WR", "TE") else 0.18), 0.5),
+            "pass_yds": _pack(pass_yds, 48.0),
+            "rush_yds": _pack(rush_yds, 22.0),
+            "rush_att": _pack(rush_att, 4.0),
+            "rec_yds": _pack(rec_yds, 22.0),
+            "rec": _pack(rec, 1.6),
+            "td": _pack(tds, 0.5),
         }
         self._gamelog_cache[player_id] = out
         return out
 
-    def _estimate_normal_odds(self, base_mu: float, sigma: float, line: float) -> float:
-        p = _normal_over_prob(base_mu, sigma, line)
-        imp = min(0.88, max(0.20, p))
-        return round(max(1.25, (1.0 / imp) * 0.94), 2)
-
-    def _estimate_poisson_odds(self, lam: float, line: float) -> float:
-        p = _poisson_over_prob(lam, line)
-        imp = min(0.88, max(0.15, p))
+    def _estimate_prob_odds(self, prob: float) -> float:
+        imp = min(0.88, max(0.20, prob))
         return round(max(1.25, (1.0 / imp) * 0.94), 2)
 
     def _eval_game_props(self, game: dict, now_utc: datetime, tz_mx: timezone, props_odds_map: dict = None) -> list:
@@ -248,25 +279,29 @@ class BlitzPropsEngine:
                 p_norm = _norm_player_name(pl["player"])
                 if pos == "QB":
                     markets_cfg = [
-                        ("PASS_YDS", gl["pass_yds"], "Over {line} Yds Pase", "normal", f_pass_def * f_wind_pass * f_mot, 120.0),
-                        ("RUSH_YDS", gl["rush_yds"], "Over {line} Yds Tierra", "normal", f_rush_def * f_wind_rush * f_mot, 10.0),
-                        ("RUSH_ATT", gl["rush_att"], "Over {line} Intentos Carrera", "normal", f_rush_def * f_wind_rush * f_mot, 2.5),
+                        ("PASS_YDS", gl["pass_yds"], "{side} {line} Yds Pase", "normal", f_pass_def * f_wind_pass * f_mot, 120.0),
+                        ("RUSH_YDS", gl["rush_yds"], "{side} {line} Yds Tierra", "normal", f_rush_def * f_wind_rush * f_mot, 10.0),
+                        ("RUSH_ATT", gl["rush_att"], "{side} {line} Intentos Carrera", "normal", f_rush_def * f_wind_rush * f_mot, 2.5),
                     ]
                 elif pos == "RB":
                     markets_cfg = [
-                        ("RUSH_YDS", gl["rush_yds"], "Over {line} Yds Tierra", "normal", f_rush_def * f_wind_rush * f_mot, 20.0),
-                        ("RUSH_ATT", gl["rush_att"], "Over {line} Intentos Carrera", "normal", f_rush_def * f_wind_rush * f_mot, 6.0),
-                        ("REC", gl["rec"], "Over {line} Recepciones", "normal", f_pass_def * f_wind_pass * f_mot, 1.2),
+                        ("RUSH_YDS", gl["rush_yds"], "{side} {line} Yds Tierra", "normal", f_rush_def * f_wind_rush * f_mot, 20.0),
+                        ("RUSH_ATT", gl["rush_att"], "{side} {line} Intentos Carrera", "normal", f_rush_def * f_wind_rush * f_mot, 6.0),
+                        ("REC", gl["rec"], "{side} {line} Recepciones", "normal", f_pass_def * f_wind_pass * f_mot, 1.2),
                         ("TD", gl["td"], "Anota Touchdown (Anytime TD)", "poisson", ((f_rush_def + f_pass_def) / 2.0) * f_mot, 0.25),
                     ]
                 else:
                     markets_cfg = [
-                        ("REC_YDS", gl["rec_yds"], "Over {line} Yds Recepción", "normal", f_pass_def * f_wind_pass * f_mot, 18.0),
-                        ("REC", gl["rec"], "Over {line} Recepciones", "normal", f_pass_def * f_wind_pass * f_mot, 1.8),
+                        ("REC_YDS", gl["rec_yds"], "{side} {line} Yds Recepción", "normal", f_pass_def * f_wind_pass * f_mot, 18.0),
+                        ("REC", gl["rec"], "{side} {line} Recepciones", "normal", f_pass_def * f_wind_pass * f_mot, 1.8),
                         ("TD", gl["td"], "Anota Touchdown (Anytime TD)", "poisson", f_pass_def * f_mot, 0.22),
                     ]
 
                 for market, st, label_tpl, dist_type, mult, min_mu in markets_cfg:
+                    # Omitir si el jugador no tiene datos reales suficientes en ESPN
+                    if not st:
+                        continue
+
                     base_mu = (0.60 * st["season"]) + (0.40 * st["l8"])
                     if base_mu < min_mu:
                         continue
@@ -277,67 +312,85 @@ class BlitzPropsEngine:
                     real_prop = game_odds_bucket.get(p_norm, {}).get(market)
                     if real_prop:
                         final_line = float(real_prop["line"])
-                        est_odds = float(real_prop["over_odds"])
+                        over_odds = float(real_prop.get("over_odds") or 1.91)
+                        under_odds = float(real_prop.get("under_odds") or 1.91)
                         odds_source = real_prop.get("source", "Parlay API")
                     else:
                         if dist_type == "poisson":
                             final_line = 0.5
-                            est_odds = self._estimate_poisson_odds(base_mu, final_line)
+                            p_ov_base = _poisson_over_prob(base_mu, final_line)
+                            over_odds = self._estimate_prob_odds(p_ov_base)
+                            under_odds = 0.0
                             odds_source = "Poisson (Estimado)"
                         else:
-                            final_line = _to_half_line(base_mu * 0.94)
-                            est_odds = self._estimate_normal_odds(base_mu, sigma, final_line)
+                            # Línea neutral real alrededor del promedio del jugador
+                            final_line = _to_half_line(base_mu)
+                            p_ov_base = _normal_over_prob(base_mu, sigma, final_line)
+                            over_odds = self._estimate_prob_odds(p_ov_base)
+                            under_odds = self._estimate_prob_odds(1.0 - p_ov_base)
                             odds_source = "Normal (Estimado)"
 
-                    prob_val = _poisson_over_prob(adj_mu, final_line) if dist_type == "poisson" else _normal_over_prob(adj_mu, sigma, final_line)
-                    prob_pct = round(prob_val * 100.0, 2)
-                    hit_rate = round((sum(1 for v in st["vals"] if v > final_line) / max(len(st["vals"]), 1)) * 100.0, 1)
-                    fair_odds = round(1.0 / max(prob_val, 0.01), 2)
-                    ev_pct = round(((prob_val * est_odds) - 1.0) * 100.0, 2)
+                    # Evaluar OVER y UNDER (excepto Anytime TD que es solo Over)
+                    sides_to_eval = [("Over", _poisson_over_prob(adj_mu, final_line), over_odds)] if dist_type == "poisson" else [
+                        ("Over", _normal_over_prob(adj_mu, sigma, final_line), over_odds),
+                        ("Under", 1.0 - _normal_over_prob(adj_mu, sigma, final_line), under_odds),
+                    ]
 
-                    prop_obj = {
-                        "game_id": str(game["game_id"]),
-                        "date_str": week_str,
-                        "matchup": f"{a_abbr} @ {h_abbr}",
-                        "kickoff": game["kickoff"],
-                        "player_id": pl["player_id"],
-                        "player": pl["player"],
-                        "headshot": pl["headshot"],
-                        "team": team_abbr,
-                        "team_name": team_name,
-                        "team_logo": team_logo,
-                        "opp": opp_abbr,
-                        "pos": pos,
-                        "market": market,
-                        "line": final_line,
-                        "label": label_tpl.format(line=final_line),
-                        "proj": round(adj_mu, 2),
-                        "season_avg": round(st["season"], 2),
-                        "l10_avg": round(st["l8"], 2),
-                        "l10_hit_rate": hit_rate,
-                        "prob": prob_pct,
-                        "fair_odds": fair_odds,
-                        "odds": est_odds,
-                        "odds_source": odds_source,
-                        "motivation_tag": mot["tag"],
-                        "ev_pct": ev_pct,
-                        "status": game["status"],
-                        "audit_status": "PENDING",
-                    }
-                    prop_obj.update(_build_lock_meta(prop_obj, now_utc, tz_mx))
-                    out_props.append(prop_obj)
+                    for side_name, prob_val, est_odds in sides_to_eval:
+                        if not est_odds or est_odds < 1.25:
+                            continue
+                        prob_pct = round(prob_val * 100.0, 2)
+                        if side_name == "Over":
+                            hit_rate = round((sum(1 for v in st["vals"] if v > final_line) / max(len(st["vals"]), 1)) * 100.0, 1)
+                        else:
+                            hit_rate = round((sum(1 for v in st["vals"] if v < final_line) / max(len(st["vals"]), 1)) * 100.0, 1)
+                        fair_odds = round(1.0 / max(prob_val, 0.01), 2)
+                        ev_pct = round(((prob_val * est_odds) - 1.0) * 100.0, 2)
+
+                        prop_obj = {
+                            "game_id": str(game["game_id"]),
+                            "date_str": week_str,
+                            "matchup": f"{a_abbr} @ {h_abbr}",
+                            "kickoff": game["kickoff"],
+                            "player_id": pl["player_id"],
+                            "player": pl["player"],
+                            "headshot": pl["headshot"],
+                            "team": team_abbr,
+                            "team_name": team_name,
+                            "team_logo": team_logo,
+                            "opp": opp_abbr,
+                            "pos": pos,
+                            "market": market,
+                            "side": side_name.upper(),
+                            "line": final_line,
+                            "label": label_tpl.format(side=side_name, line=final_line),
+                            "proj": round(adj_mu, 2),
+                            "season_avg": round(st["season"], 2),
+                            "l10_avg": round(st["l8"], 2),
+                            "l10_hit_rate": hit_rate,
+                            "prob": prob_pct,
+                            "fair_odds": fair_odds,
+                            "odds": est_odds,
+                            "odds_source": odds_source,
+                            "motivation_tag": mot["tag"],
+                            "ev_pct": ev_pct,
+                            "status": game["status"],
+                            "audit_status": "PENDING",
+                        }
+                        prop_obj.update(_build_lock_meta(prop_obj, now_utc, tz_mx))
+                        out_props.append(prop_obj)
 
         return out_props
 
     def _pick_diversified_top3(self, cands: list) -> list:
         sort_key = lambda x: (x["prob"] * 0.55 + x.get("ev_pct", 0) * 2.0 + x["l10_hit_rate"] * 0.15)
         elite = sorted(
-            [p for p in cands if p["prob"] >= 60.0 and p["odds"] >= 1.45 and p.get("ev_pct", -99.0) >= 2.0],
+            [p for p in cands if p["prob"] >= 58.0 and p["odds"] >= 1.45 and p.get("ev_pct", -99.0) >= 2.0],
             key=sort_key,
             reverse=True,
         )
         fallback = sorted(
-            [p for p in cands if p["prob"] >= 55.0 and p["odds"] >= 1.43],
+            [p for p in cands if p["prob"] >= 54.0 and p["odds"] >= 1.43],
             key=sort_key,
             reverse=True,
         )
@@ -370,11 +423,21 @@ class BlitzPropsEngine:
             h_abbr, a_abbr = g["home_team"], g["away_team"]
 
             def pick_team_top3(team_code):
-                pool = [p for p in g_props if p["team"] == team_code and p["prob"] >= 55.0 and p["odds"] >= 1.43]
+                pool = [p for p in g_props if p["team"] == team_code and p["prob"] >= 54.0 and p["odds"] >= 1.43]
                 if not pool:
                     pool = [p for p in g_props if p["team"] == team_code]
                 pool.sort(key=lambda x: (x["prob"] * 0.65 + max(x.get("ev_pct", 0), 0) * 1.8), reverse=True)
-                return pool[:3]
+                # Evitar repetir el mismo jugador + mercado en Over y Under
+                selected, seen_mk = [], set()
+                for p in pool:
+                    mk = (p["player_id"], p["market"])
+                    if mk in seen_mk:
+                        continue
+                    seen_mk.add(mk)
+                    selected.append(p)
+                    if len(selected) == 3:
+                        break
+                return selected
 
             by_game[gid] = {
                 "home_team": h_abbr,
@@ -397,7 +460,7 @@ class BlitzPropsEngine:
         self.top3_by_date = top3_by_date
         self.daily_top3 = next(iter(top3_by_date.values()), [])
         self._recompute_record()
-        print(f"[NFL PROPS] Completado (con bajas y playoffs): {len(self.all_candidates)} candidatos en {len(self.by_game)} juegos.")
+        print(f"[NFL PROPS] Completado (titulares reales + Over/Under): {len(self.all_candidates)} candidatos en {len(self.by_game)} juegos.")
 
     def _recompute_record(self):
         saved = self.vault.get_all_periods("nfl_props") or {}
