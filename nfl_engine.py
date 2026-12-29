@@ -904,12 +904,23 @@ class BlitzEngine:
                 })
 
         # ---- EVALUACIÓN EQUILIBRADA (NFL: Prob >= 58%, EV 2.5%–18%, cuota >= 1.50) ----
+        # Detectar si la línea original del casino es un número entero cerrado (ej. -3, +7, 40, 42)
+        sp_is_integer = abs(sp_h - round(sp_h)) < 1e-6
+        tot_is_integer = abs(tot_line - round(tot_line)) < 1e-6
+
         def balanced_score(c: dict) -> float:
             # Penalización de -2.0 solo en Totales al aire libre (0.0 en domo/techo retráctil)
             total_pen = (0.0 if is_dome else 2.0) if c["market"] == "TOTAL" else 0.0
-            # Bono moderado de +1.5 a Spread Alt para desempatar con colchón sin sesgar
-            spread_bonus = 1.5 if (c["market"] == "SPREAD" and "Alt" in c.get("label", "")) else 0.0
-            return (c["prob"] * 0.65) + (c["edge"] * 1.8) + spread_bonus - total_pen
+
+            # Bono de +1.5 al Alt SOLO si la línea original del mercado es un entero cerrado (riesgo de push / número clave)
+            is_alt = "Alt" in c.get("label", "")
+            alt_bonus = 0.0
+            if is_alt and c["market"] == "SPREAD" and sp_is_integer:
+                alt_bonus = 1.5
+            elif is_alt and c["market"] == "TOTAL" and tot_is_integer:
+                alt_bonus = 1.5
+
+            return (c["prob"] * 0.65) + (c["edge"] * 1.8) + alt_bonus - total_pen
 
         all_cands = ml_cands + sp_cands + tot_cands
 
